@@ -1,15 +1,17 @@
 {
   "name": "devteam",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "A modular, safety-conscious AI development team for Unity",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node --import tsx index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "check": "npm run typecheck && npm test"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "commonjs",
+  "type": "module",
   "dependencies": {
     "@ai-sdk/anthropic": "4.0.112",
     "@ai-sdk/google": "4.0.129",
@@ -22,5 +24,8 @@
     "@types/node": "26.6.11",
     "tsx": "4.23.15",
     "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   }
 }

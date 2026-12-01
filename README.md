@@ -1,2 +1,160 @@
 # devteam
-Custom multi agent dev team
+
+A TypeScript development team for a Unity 2D game: a Game Architect designs a feature, a Unity Programmer implements it, and a QA Reviewer checks the result. Deterministic TypeScript controls delegation and fix rounds. The current provider is OpenAI through `@openai/agents`.
+
+## Install and configure
+
+Use Node.js 22.12+ (validated here with Node 24.4) and npm:
+
+```bash
+npm ci
+npm run check
+```
+
+If you do not already have `.env`, copy `.env.example` to `.env`. Keep an existing `.env` and add missing settings manually. Set `OPENAI_API_KEY` and `GPT_MODEL` to a model available to your account that supports tools and structured outputs. There is deliberately no hardcoded model name. **Normal runs, including planning, make paid OpenAI calls. Tests, type checks, and `--help` do not.**
+
+| Variable | Meaning / default |
+| --- | --- |
+| `OPENAI_API_KEY` | Required; never logged or written by the app |
+| `GPT_MODEL` | Common model fallback; required unless all individual models are supplied |
+| `ARCHITECT_MODEL` | Architect override; falls back to `GPT_MODEL` |
+| `PROGRAMMER_MODEL` | Programmer override; falls back to `GPT_MODEL` |
+| `REVIEWER_MODEL` | Reviewer override; falls back to `GPT_MODEL` |
+| `UNITY_PROJECT_PATH` | Optional absolute path to your Unity project, containing `Assets/` |
+| `UNITY_MCP_URL` | Optional Streamable HTTP endpoint, typically `http://localhost:8080/mcp` |
+| `MAX_DEV_ITERATIONS` | Maximum **fix rounds after the initial implementation**; default 3, allowed 0–20 |
+| `MAX_PROGRAMMER_TURNS` | SDK model turn limit per programmer invocation; default 30, allowed 1–200 |
+| `MAX_REVIEWER_TURNS` | SDK model turn limit per reviewer invocation; default 20, allowed 1–200 |
+| `MAX_ARCHITECT_TURNS` | SDK model turn limit per architect invocation; default 15, allowed 1–200 |
+
+Blank optional values are treated as unset. URLs must use HTTP(S) without embedded credentials, query strings or fragments. Environment variables already present in the shell take precedence over `.env`. `.env` and local memory artifacts are ignored by Git; `.env.example` is safe to commit.
+
+## Run
+
+```bash
+# Default task: a difficult platforming section
+npm start
+
+# Custom feature
+npm start -- "Create a difficult platforming section"
+
+# Inspect files and propose changes, without any project writes or Unity connection
+npm start -- --plan "Design a double-jump mechanic"
+
+# Help requires no configuration and makes no API calls
+npm start -- --help
+
+# Offline validation
+npm run typecheck
+npm test
+npm run check
+```
+
+Without `UNITY_PROJECT_PATH`, the app automatically uses planning-only mode. With a path and no MCP server, development can still propose and perform approved filesystem changes; Unity compilation, scene inspection and runtime tests remain unavailable. Set `--plan` explicitly whenever you want inspection and proposals only.
+
+Every file create/overwrite, directory creation, Unity mutation and test launch displays a human approval request in the terminal. Type `yes` to approve that one operation. All other answers, EOF/noninteractive execution and cancellation deny it. File prompts show old/new previews and the proposed SHA-256; deny a truncated preview if you need more review. Approval is a host callback, never a tool parameter or something another model can grant. No `--yes` bypass is provided.
+
+Activity events go to stderr with UTC timestamps, stage, agent/tool names, elapsed time, token usage, QA findings and fix-round numbers. Final structured results go to stdout for human review. Logger sinks can later forward events to a dashboard; inputs, file contents and raw SDK errors are not activity logs. Known API credentials are redacted from terminal output. SDK tracing is disabled.
+
+Exit codes: `0` for a completed plan or QA-approved result, `2` for unresolved QA/acceptance criteria at the limit, `1` for configuration/execution failure, `130` for interrupted execution. QA approval always still requires human review. Partial modifications may remain after a failure or cancellation; inspect the project before restarting.
+
+## Architecture
+
+```text
+devteam/
+├── agents/           # Role prompts, tools, structured output; OpenAI runner adapter
+├── config/env.ts     # Central validation and fallback models
+├── tools/
+│   ├── filesystem.ts # Bounded Unity project filesystem policy and SDK tools
+│   └── unity.ts      # SDK MCP client, dynamic discovery and per-role policy
+├── workflows/
+│   ├── schemas.ts    # Zod plans, implementation reports, QA and test evidence
+│   └── developFeature.ts
+├── utils/            # Activity events, approval, mutex and process lease
+├── tests/            # Offline tests using temporary projects and mocks
+├── memory/           # Reserved for future opt-in persistence; empty today
+├── cli.ts
+└── index.ts
+```
+
+- **Game Architect:** reads project files; returns requirements, implementation steps, exact acceptance criteria and constraints. Has no write or Unity tools.
+- **Unity Programmer:** inspects source before editing; receives filesystem writes and approved Unity operations; separates completed changes from proposals and reports test evidence and limitations.
+- **QA Reviewer:** reads actual files and Unity state; can request a test launch with approval; returns structured issues, criterion-by-criterion results and test evidence. Cannot edit source, mutate scenes or invoke the programmer.
+
+Workflow: architect → initial programmer → reviewer → up to N programmer/reviewer fix rounds → human review. `MAX_DEV_ITERATIONS=3` permits at most four programmer runs and four QA runs. Each run has its own SDK model-turn budget. Planning runs all three roles once and does not attempt implementation fixes. The original task, plan, current implementation, previous reports and bounded host tool evidence are supplied between invocations. Provider inputs are detached copies so an adapter cannot mutate the workflow's requirements.
+
+`approved: true` alone cannot stop the loop: every original criterion must have exactly one `met` result, no issues may remain, and no reported test may have failed. Missing/unverified criteria exhaust the configured limit and require attention. Output schemas are validated again by the workflow. Models are instructed to distinguish unavailable/not-run tests from actual success; structured output does not independently prove their factual claims.
+
+The original `asTool()` calls were supported SDK usage, but their nested turn limits did not enforce development fix rounds. They have been replaced with explicit sequential calls. There are no recursive agent calls or agent-controlled workflow transitions.
+
+The `DevelopmentTeam` interface is the provider boundary. To add Claude, Gemini or a local model later, implement its three methods and return the same schemas; the workflow and filesystem policy do not need to change. No additional provider is implemented now. The repository's existing Anthropic, Google and extensions packages remain installed but unused.
+
+## Filesystem policy
+
+Agents receive `list_project_files`, `read_file`, `write_file`, `search_project_files`, and `create_directory` according to their role. Tools return `{ ok: true, data }` or `{ ok: false, error: { code, message } }`.
+
+- Paths must be relative to the canonical `UNITY_PROJECT_PATH`. Absolute paths, `..` segments, backslashes, hidden/sensitive paths, symbolic links (including internal links), multiply linked files and a replaced root are rejected. Final files are opened with `O_NOFOLLOW`.
+- Root access is limited to `Assets`, `Packages` and approved metadata. `ProjectSettings` files are protected except read access to `ProjectVersion.txt`. Writes are limited to supported text assets under `Assets`; package manifests and project configuration cannot be overwritten.
+- `Library`, `Temp`, `Logs`, `obj`, build outputs, `node_modules` and user settings are excluded. Supported text reads include C#, shaders, JSON and Unity YAML. Binary assets are not read or written. Direct writes to scenes, prefabs, `.asset` and `.meta` files are prohibited; use approved Unity tools.
+- File reads/writes are limited to 256 KiB. Listings return up to 200 entries. Literal search returns at most 100 matches (300 characters per line), visits at most 3,000 entries and has an approximately 4 MiB scan budget (one bounded file can exceed the remaining budget). Truncated results are marked explicitly.
+- All writes require approval. An existing file is rechecked after approval; changes made while the prompt was open cause the overwrite to fail. Directory creation is restricted and approved. No deletion, arbitrary shell or arbitrary C# execution tool exists.
+
+Tools share a mutex and SDK function-tool concurrency is one. An exclusive temporary lease prevents another devteam process targeting the same canonical project from starting. Unity test jobs block file writes and Unity mutations until the same job has returned a terminal status. If a launch times out or its job ID is unknown, modifications stay blocked for that run.
+
+The lease file is `devteam-<first 24 hex characters of SHA256(canonical project path)>.lock` in Node's `os.tmpdir()` (on macOS, normally under `$TMPDIR`). It contains a PID and project path. Normal exits release it. After a hard kill, inspect that exact file and confirm the PID is no longer running and Unity tests have finished before manually removing the stale file. The app does not guess whether it is safe to steal a lock.
+
+## Unity MCP setup on macOS
+
+Unity MCP is optional and is **not installed or started by devteam**. Follow the [Coplay installation guide](https://coplaydev.github.io/unity-mcp/getting-started/install) for your version.
+
+1. Install Git, Python 3.10+ and `uv` if needed. With an existing Homebrew installation, `brew install uv` is one option; Coplay's setup wizard also guides dependency setup.
+2. Open your Unity project. In Package Manager, add from Git URL:
+
+   ```text
+   https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#main
+   ```
+
+   This tracks Coplay's stable branch; pin a reviewed release tag for a reproducible game setup.
+3. Open **Window → MCP for Unity**. Complete the wizard, choose **HTTP** transport, start the server and connect/start the Unity session. The exact button labels depend on the plugin release. devteam does not need to be one of the wizard's detected clients; its `.env` config supplies the URL.
+4. Copy the HTTP `/mcp` endpoint shown in the window into `UNITY_MCP_URL`; the documented default is `http://localhost:8080/mcp`. Set `UNITY_PROJECT_PATH` to the same project's absolute root.
+5. Keep that Editor open. Initially use a single connected Unity instance. devteam reads `mcpforunity://project/info` before exposing tools and before every call, and rejects an unverified/mismatched root. Automatic multi-instance selection is not implemented.
+6. Enable the plugin's testing tool group if `run_tests`/`get_test_job` are absent. Tests in your game and its Unity Test Framework setup must already exist for meaningful execution results.
+7. Start with `npm start -- --plan "Inspect the player architecture"`, then run development from an interactive terminal and review each proposed operation.
+
+The integration uses the installed [OpenAI Agents SDK MCP client](https://openai.github.io/openai-agents-js/guides/mcp/): `MCPServerStreamableHttp`, live `listTools()` discovery and `mcpToFunctionTool` conversion of server-provided schemas. It closes the connection in `finally`, including after errors and signals, and closes partial connections when discovery or identity verification fails.
+
+Discovered tools are filtered by a reviewed policy rather than trusting MCP `readOnlyHint` annotations:
+
+| Tool | Programmer | Reviewer |
+| --- | --- | --- |
+| `find_gameobjects` | Inspect | Inspect |
+| `read_console` | `get` only | `get` only |
+| `manage_scene` | Inspection plus approved `create`, `load`, `save` | `get_hierarchy`, `get_active`, `get_build_settings`, `get_loaded_scenes` |
+| `manage_gameobject` | Approved `create`, `modify`, `delete`, `duplicate`, `move` | Unavailable |
+| `run_tests` | Approved launch | Approved launch |
+| `get_test_job` | Poll results | Poll results |
+| All other tools | Unavailable | Unavailable |
+
+Scene changes require explicit `Assets/` paths. Asset path arguments are checked against the filesystem policy. Per-call project/instance overrides, console clearing, batch calls, arbitrary code execution and script manipulation through MCP are blocked. C# source changes use the filesystem tools. Tool names/action schemas vary by Coplay version; unavailable tools are omitted, and unknown actions fail closed. An unavailable server falls back to filesystem-only development. A reachable server that cannot identify the correct project is also disabled.
+
+## Extend tools and agents
+
+Add a tool module using the SDK's `tool()` and a Zod object for parameters. Use required or nullable fields for strict schemas. Keep input/output bounds and return useful structured errors. Reuse `ProjectFilesystem` for disk access, the shared mutex for resource operations and the host `Approve` callback for mutations. Attach it explicitly to the permitted role in `agents/team.ts`/`cli.ts`. Add offline tests before widening the Unity policy; newly discovered MCP tools are deliberately not auto-authorized.
+
+Add a role module in `agents/`, define its output schema in `workflows/schemas.ts`, then explicitly add its stage to the workflow and provider adapter. Keep iteration limits and resource scheduling in code. SDK `needsApproval` interruptions from third-party tools currently stop safely; this initial CLI uses immediate host approval callbacks rather than resumable SDK approval sessions. Do not silently auto-approve extension tools.
+
+## Validation and limitations
+
+`npm run check` runs strict TypeScript checking followed by Node's test runner through `tsx`. Tests use injected teams, a mock Unity client and temporary directories. They cover configuration, filesystem restrictions, traversal and link escapes, approvals, changed-file rejection, read/search limits, fix-round limits, schema validation, planning mode, project identity, discovery failures, cleanup, async test exclusion, redaction and process leases. No tests load `.env`, call a paid model or touch your real game. SDK-converted MCP tools are invoked directly in tests without an AI model.
+
+Current limitations:
+
+- Real model responses and a live Coplay/Unity session require manual integration verification. No compilation or runtime test success is claimed by this setup. Test results are reported with evidence, but model interpretations still need human review.
+- Only one workflow runs per project. Other MCP clients, manual Editor changes and hostile processes do not honor devteam's lock. Portable Node path checks cannot eliminate all OS-level races with another process swapping ancestors between checks and I/O; this is a local trusted-project tool policy, not an operating-system sandbox.
+- Unity executes existing project/editor scripts during ordinary editing and tests. Only use trusted projects and approve operations you understand. No arbitrary code execution MCP entrypoint is exposed to agents.
+- File writes are not transactional across files; an OS/I/O failure can leave a partial write. There is no rollback, Git commit, auto-staging or persistent resume. Use your game's version control before starting work.
+- Read/search/list output is bounded but has no general pagination yet. Large/binary assets need dedicated Unity tools. File writes protect common sensitive paths; they are not a complete secret scanner for credentials embedded in ordinary source files.
+- Plans, reports and host tool evidence live in memory only. Large tasks/history can reach model context limits. Fix and turn limits bound work but are not dollar/token budgets. A model/API failure stops the run, preserving whatever approved changes already completed.
+- MCP supports Streamable HTTP only. Legacy SSE, stdio, authenticated remote servers and automatic installation are not included. Pending Unity test jobs are not cancelled by closing the MCP connection; verify the Editor before restarting after interruption.
+
+Next milestones: a live integration smoke test in a disposable Unity project; richer inspectable diffs and atomic file replacement; exact test-evidence validation and compilation status tools; explicit multi-instance routing; resumable approved work and persistent project memory; provider adapters and cost budgets; more reviewed Unity tools.

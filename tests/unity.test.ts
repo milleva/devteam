@@ -1,0 +1,124 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { RunContext } from '@openai/agents';
+import { UnityConnection, unityToolAllowed, type UnityClient } from '../tools/unity.js';
+import { ProjectFilesystem } from '../tools/filesystem.js';
+import { Logger } from '../utils/logger.js';
+import { Mutex } from '../utils/mutex.js';
+const logger = new Logger(() => {});
+const text = (value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }];
+
+async function setup() {
+  const root = await mkdtemp(path.join(tmpdir(), 'devteam-unity-'));
+  await mkdir(path.join(root, 'Assets'));
+  const filesystem = await ProjectFilesystem.create(root, { approve: async () => true });
+  const calls: string[] = [];
+  let projectRoot = root;
+  let connectFails = false;
+  let discoveryFails = false;
+  let testStatus = 'running';
+  const client: UnityClient = {
+    connect: async () => { calls.push('connect'); if (connectFails) throw new Error('offline'); },
+    close: async () => { calls.push('close'); },
+    listTools: async () => {
+      calls.push('listTools');
+      if (discoveryFails) throw new Error('discovery failed');
+      return ['manage_scene', 'read_console', 'find_gameobjects', 'run_tests', 'get_test_job', 'manage_gameobject', 'execute_code', 'batch_execute'].map(name => ({ name, inputSchema: { type: 'object' as const, properties: { action: { type: 'string' }, path: { type: 'string' }, name: { type: 'string' }, mode: { type: 'string' }, job_id: { type: 'string' } }, required: [], additionalProperties: false } }));
+    },
+    readResource: async () => ({ contents: text({ success: true, data: { projectRoot } }).map(v => ({ ...v, uri: 'mcpforunity://project/info' })) }),
+    callToolResult: async (name, args) => {
+      calls.push(name);
+      if (name === 'run_tests') return { content: text({ success: true, data: { job_id: 'our-job' } }) };
+      if (name === 'get_test_job') return { content: text({ success: true, data: { status: testStatus, job_id: args?.job_id } }) };
+      return { content: text({ success: true, data: {} }) };
+    },
+  };
+  return {
+    root, filesystem, calls, client,
+    options: { url: 'http://localhost:8080/mcp', filesystem, planningOnly: false, approve: async () => true, mutex: new Mutex(), logger, clientFactory: () => client },
+    setProject: (value: string) => { projectRoot = value; },
+    failConnect: () => { connectFails = true; },
+    failDiscovery: () => { discoveryFails = true; },
+    setTestStatus: (value: string) => { testStatus = value; },
+    cleanup: () => rm(root, { recursive: true, force: true }),
+  };
+}
+test('no Unity config and planning mode never create or connect a client', async () => {
+  let factories = 0;
+  const options = { planningOnly: false, approve: async () => false, mutex: new Mutex(), logger, clientFactory: () => { factories++; throw new Error('Must not connect'); } };
+  assert.equal(await UnityConnection.connect(options), undefined);
+  assert.equal(await UnityConnection.connect({ ...options, planningOnly: true, url: 'http://localhost' }), undefined);
+  assert.equal(factories, 0);
+});
+test('unavailable servers and discovery failures close partial connections', async t => {
+  for (const failure of ['connect', 'discovery'] as const) {
+    const f = await setup(); t.after(f.cleanup);
+    if (failure === 'connect') f.failConnect(); else f.failDiscovery();
+    assert.equal(await UnityConnection.connect(f.options), undefined);
+    assert.equal(f.calls.at(-1), 'close');
+  }
+});
+test('project identity mismatch disables MCP and closes the client', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  f.setProject(tmpdir());
+  assert.equal(await UnityConnection.connect(f.options), undefined);
+  assert.equal(f.calls.at(-1), 'close');
+});
+test('dynamic tool discovery filters unsafe tools and reviewer mutations', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  const unity = await UnityConnection.connect(f.options); assert.ok(unity);
+  t.after(() => unity.close());
+  const reviewerNames = unity.toolsFor('reviewer').map(tool => tool.name);
+  assert.ok(reviewerNames.includes('unity_run_tests'));
+  assert.ok(!reviewerNames.includes('unity_manage_gameobject'));
+  assert.ok(!reviewerNames.includes('unity_execute_code'));
+  assert.ok(!reviewerNames.includes('unity_batch_execute'));
+  assert.ok(unity.toolsFor('programmer').some(tool => tool.name === 'unity_manage_gameobject'));
+  const denied = await unity.call('manage_scene', { action: 'save', path: 'Assets/Scene.unity' }, 'reviewer');
+  assert.equal(JSON.parse(denied).ok, false);
+  assert.ok(!f.calls.includes('manage_scene'));
+  // Exercise the SDK-converted tool through its real invocation API, without a model.
+  const scene = unity.toolsFor('reviewer').find(tool => tool.name === 'unity_manage_scene');
+  assert.ok(scene && scene.type === 'function');
+  await scene.invoke(new RunContext(undefined), JSON.stringify({ action: 'get_active' }));
+  assert.ok(f.calls.includes('manage_scene'));
+});
+test('mutation approval, asset path policy and identity are enforced before dispatch', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  const unity = await UnityConnection.connect({ ...f.options, approve: async () => false }); assert.ok(unity);
+  t.after(() => unity.close());
+  for (const args of [{ action: 'save', path: '../outside.unity' }, { action: 'save', path: 'Assets/Scene.unity' }, { action: 'create', path: 'Assets/Scenes', name: '../Escape' }]) {
+    assert.equal(JSON.parse(await unity.call('manage_scene', args, 'programmer')).ok, false);
+  }
+  assert.ok(!f.calls.includes('manage_scene'));
+  f.setProject(tmpdir());
+  assert.equal(JSON.parse(await unity.call('manage_scene', { action: 'get_active' }, 'programmer')).ok, false);
+});
+test('pending async tests block Unity and filesystem mutations until the same job ends', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  const unity = await UnityConnection.connect(f.options); assert.ok(unity); t.after(() => unity.close());
+  await unity.call('run_tests', { mode: 'EditMode' }, 'reviewer');
+  assert.equal((await f.filesystem.writeFile('Assets/Player.cs', 'class Player {}')).ok, false);
+  assert.equal(JSON.parse(await unity.call('manage_gameobject', { action: 'create', name: 'Player' }, 'programmer')).ok, false);
+  f.setTestStatus('succeeded');
+  await unity.call('get_test_job', { job_id: 'other-job' }, 'reviewer');
+  assert.equal((await f.filesystem.writeFile('Assets/Player.cs', 'class Player {}')).ok, false);
+  await unity.call('get_test_job', { job_id: 'our-job' }, 'reviewer');
+  assert.equal((await f.filesystem.writeFile('Assets/Player.cs', 'class Player {}')).ok, true);
+});
+test('cleanup is idempotent and occurs when stage code throws', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  const unity = await UnityConnection.connect(f.options); assert.ok(unity);
+  await assert.rejects((async () => { try { throw new Error('agent failed'); } finally { await unity.close(); } })());
+  await unity.close();
+  assert.equal(f.calls.filter(call => call === 'close').length, 1);
+});
+test('unknown and cross-instance tools fail closed regardless of annotations', () => {
+  assert.equal(unityToolAllowed('execute_code', {}, 'programmer'), false);
+  assert.equal(unityToolAllowed('read_console', { action: 'clear' }, 'reviewer'), false);
+  assert.equal(unityToolAllowed('read_console', { action: 'get', unity_instance: 'other' }, 'programmer'), false);
+  assert.equal(unityToolAllowed('manage_scene', { action: 'validate', auto_repair: true }, 'reviewer'), false);
+});
