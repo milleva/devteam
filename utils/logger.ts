@@ -6,6 +6,25 @@ export interface ActivityEvent {
 }
 export type EventSink = (event: ActivityEvent) => void;
 
+export function errorDiagnostic(error: unknown): ActivityEvent['data'] {
+  const data: NonNullable<ActivityEvent['data']> = {};
+  const knownCodes = new Set(['model_not_found', 'invalid_api_key', 'insufficient_quota', 'rate_limit_exceeded', 'invalid_json_schema', 'invalid_function_parameters', 'unsupported_parameter', 'unsupported_value', 'invalid_value', 'context_length_exceeded', 'ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET']);
+  let current = error;
+  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
+    const item = current as Record<string, unknown>;
+    if (typeof item.status === 'number' && item.status >= 100 && item.status <= 599) data.status = item.status;
+    if (typeof item.code === 'string' && knownCodes.has(item.code)) data.code = item.code;
+    if (typeof item.param === 'string' && /^(model|text\.format(?:\.[a-z_]+)*|tools(?:\[\d+\]|\.\d+)?(?:\.[a-z_]+)*|parallel_tool_calls|temperature|reasoning(?:\.[a-z_]+)*)$/.test(item.param)) data.parameter = item.param;
+    current = item.cause;
+  }
+  if (data.code === 'model_not_found' || data.status === 404) data.hint = 'Check that the configured API model ID exists and your API project has access.';
+  else if (data.status === 401) data.hint = 'Check OPENAI_API_KEY and the API project credentials.';
+  else if (data.status === 429) data.hint = 'Check API quota, billing and rate limits.';
+  else if (data.status === 400) data.hint = 'The API rejected the request. Check the reported parameter and model capabilities.';
+  else if (data.code) data.hint = 'Check API connectivity or the reported API error code.';
+  return data;
+}
+
 export function redact(text: string, secrets: readonly string[] = []): string {
   let safe = text.replace(/\bsk-[a-zA-Z0-9_-]+/g, '[REDACTED]');
   for (const secret of secrets) {
@@ -32,6 +51,6 @@ export class Logger {
 
   error(error: unknown): void {
     const kind = error instanceof Error ? error.name : 'UnknownError';
-    this.emit('error', 'Operation failed; raw request details suppressed.', { kind });
+    this.emit('error', 'Operation failed; raw request details suppressed.', { kind, ...errorDiagnostic(error) });
   }
 }

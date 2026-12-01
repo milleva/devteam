@@ -27,3 +27,6 @@ test('zero fix rounds is valid and separate from model turns', () => {
   assert.equal(config.maxDevIterations, 0);
   assert.equal(config.maxTurns.programmer, 50);
 });
+test('embedded model quotes are rejected before making API calls', () => {
+  assert.throws(() => loadConfig({ ...base, REVIEWER_MODEL: '"test-model"' }), /REVIEWER_MODEL contains/);
+});

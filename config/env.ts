@@ -46,6 +46,11 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
   if (!models.architect || !models.programmer || !models.reviewer) {
     throw new Error('Set GPT_MODEL or provide all three individual agent models.');
   }
+  for (const [role, model] of Object.entries(models)) {
+    if (model && /[\s"']/.test(model)) {
+      throw new Error(`${role.toUpperCase()}_MODEL contains whitespace or embedded quotes. Use a plain API model ID; dotenv removes one outer pair of quotes automatically.`);
+    }
+  }
   if (env.UNITY_PROJECT_PATH && !path.isAbsolute(env.UNITY_PROJECT_PATH)) {
     throw new Error('UNITY_PROJECT_PATH must be absolute.');
   }

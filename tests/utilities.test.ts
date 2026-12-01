@@ -45,3 +45,13 @@ test('CLI supports defaults, custom tasks, planning and help', () => {
   assert.equal(parseArgs(['--', '--literal']).task, '--literal');
   assert.throws(() => parseArgs(['--unknown']));
 });
+test('API errors report safe diagnostic fields without raw messages or requests', () => {
+  const events: ActivityEvent[] = [];
+  const logger = new Logger(event => events.push(event));
+  const error = Object.assign(new Error('private request body and credentials'), { status: 404, code: 'model_not_found', param: 'model', headers: { authorization: 'private' } });
+  logger.error(new Error('wrapper', { cause: error }));
+  assert.equal(events[0]?.data?.status, 404);
+  assert.equal(events[0]?.data?.code, 'model_not_found');
+  assert.equal(events[0]?.data?.parameter, 'model');
+  assert.ok(!JSON.stringify(events).includes('private'));
+});
