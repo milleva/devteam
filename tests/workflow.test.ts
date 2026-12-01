@@ -13,15 +13,15 @@ function team(reviews: QA[] = [qa]) {
   const inputs: DevelopmentContext[] = [];
   const agents: DevelopmentTeam = {
     architect: async () => { calls.architect++; return plan; },
-    programmer: async context => { calls.programmer++; inputs.push(context); return implementation; },
+    programmer: async context => { calls.programmer++; inputs.push(context); return context.planningOnly ? implementation : { ...implementation, completedChanges: ['Implemented change'] }; },
     reviewer: async () => { const result = reviews[Math.min(calls.reviewer, reviews.length - 1)]; calls.reviewer++; return result; },
   };
   return { agents, calls, inputs };
 }
 test('initial implementation plus exactly N fix rounds, independent of SDK turns', async () => {
   for (const rounds of [0, 1, 3]) {
-    const t = team();
-    const result = await developFeature('Original task', t.agents, { maxFixRounds: rounds, planningOnly: false, logger });
+    const t = team(Array.from({ length: rounds + 1 }, (_, i) => ({ ...qa, issues: [{ ...qa.issues[0]!, description: 'Issue ' + i }] })));
+    const result = await developFeature('Original task', t.agents, { maxFixRounds: rounds, planningOnly: false, approvePlan: async () => true, logger });
     assert.deepEqual(t.calls, { architect: 1, programmer: rounds + 1, reviewer: rounds + 1 });
     assert.equal(result.fixRound, rounds);
     assert.equal(result.status, 'needs_attention');
@@ -33,7 +33,7 @@ test('initial implementation plus exactly N fix rounds, independent of SDK turns
 });
 test('workflow stops early after verified QA approval', async () => {
   const t = team([qa, passing]);
-  const result = await developFeature('Task', t.agents, { maxFixRounds: 3, planningOnly: false, logger });
+  const result = await developFeature('Task', t.agents, { maxFixRounds: 3, planningOnly: false, approvePlan: async () => true, logger });
   assert.equal(t.calls.programmer, 2);
   assert.equal(result.status, 'qa_approved');
 });
@@ -56,19 +56,44 @@ test('structured output validation rejects malformed reports and false planning 
   assert.equal(qaSchema.safeParse({ ...qa, approved: 'true' }).success, false);
   const t = team();
   t.agents.reviewer = async () => ({ approved: 'yes' });
-  await assert.rejects(developFeature('Task', t.agents, { maxFixRounds: 1, planningOnly: false, logger }));
+  await assert.rejects(developFeature('Task', t.agents, { maxFixRounds: 1, planningOnly: false, approvePlan: async () => true, logger }));
   t.agents.programmer = async () => ({ ...implementation, completedChanges: ['Claimed modification'] });
   await assert.rejects(developFeature('Task', t.agents, { maxFixRounds: 1, planningOnly: true, logger }));
 });
 test('provider input mutation cannot change original plan or history', async () => {
   const t = team([qa, passing]);
   t.agents.programmer = async context => { context.plan!.requirements[0] = 'Mutated'; context.task = 'Changed'; return implementation; };
-  const result = await developFeature('Original', t.agents, { maxFixRounds: 1, planningOnly: false, logger });
+  const result = await developFeature('Original', t.agents, { maxFixRounds: 1, planningOnly: false, approvePlan: async () => true, logger });
   assert.equal(result.task, 'Original');
   assert.deepEqual(result.plan, plan);
 });
 test('invalid round limits fail before invoking any provider', async () => {
   const t = team();
-  for (const maxFixRounds of [-1, 1.5, 21, Infinity]) await assert.rejects(developFeature('Task', t.agents, { maxFixRounds, planningOnly: false, logger }));
+  for (const maxFixRounds of [-1, 1.5, 21, Infinity]) await assert.rejects(developFeature('Task', t.agents, { maxFixRounds, planningOnly: false, approvePlan: async () => true, logger }));
   assert.equal(t.calls.architect, 0);
+});
+test('declining a plan stops before any implementation or QA', async () => {
+  const t = team();
+  const result = await developFeature('Jump', t.agents, { planningOnly: false, maxFixRounds: 3, logger,
+    approvePlan: async proposed => { assert.deepEqual(proposed, plan); return false; } });
+  assert.equal(result.status, 'blocked');
+  assert.deepEqual(t.calls, { architect: 1, programmer: 0, reviewer: 0 });
+});
+
+test('host evidence stops a zero-progress round, including a denied write', async () => {
+  const t = team();
+  const result = await developFeature('Jump', t.agents, { planningOnly: false, maxFixRounds: 3, logger,
+    approvePlan: async () => true, progress: () => ({ mutations: 0, blockers: t.calls.programmer ? ['APPROVAL_DENIED'] : [] }) });
+  assert.equal(result.status, 'blocked');
+  assert.match(result.reason!, /APPROVAL_DENIED/);
+  assert.deepEqual(t.calls, { architect: 1, programmer: 1, reviewer: 0 });
+});
+
+test('identical unresolved QA findings stop after one attempted fix', async () => {
+  const t = team();
+  const result = await developFeature('Jump', t.agents, { planningOnly: false, maxFixRounds: 3, logger,
+    approvePlan: async () => true, progress: () => ({ mutations: t.calls.programmer, blockers: [] }) });
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.fixRound, 1);
+  assert.equal(t.calls.reviewer, 2);
 });

@@ -39,8 +39,8 @@ test('project lease prevents overlapping devteam processes and releases cleanly'
   await (await acquireProjectLease(root))();
 });
 test('CLI supports defaults, custom tasks, planning and help', () => {
-  assert.ok(parseArgs([]).task.includes('platforming'));
-  assert.deepEqual(parseArgs(['--plan', 'Custom feature']), { task: 'Custom feature', planningOnly: true, help: false });
+  assert.equal(parseArgs([]).task, '');
+  assert.deepEqual(parseArgs(['--plan', 'Custom feature']), { task: 'Custom feature', mode: 'planning', verbose: false, help: false });
   assert.equal(parseArgs(['--help']).help, true);
   assert.equal(parseArgs(['--', '--literal']).task, '--literal');
   assert.throws(() => parseArgs(['--unknown']));

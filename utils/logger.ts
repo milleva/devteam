@@ -1,3 +1,5 @@
+import { ProjectLeaseError } from './projectLease.js';
+
 export interface ActivityEvent {
   timestamp: string;
   type: string;
@@ -30,10 +32,14 @@ export function redact(text: string, secrets: readonly string[] = []): string {
   for (const secret of secrets) {
     if (secret) safe = safe.split(secret).join('[REDACTED]');
   }
+  safe = safe.replace(/(Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
+    .replace(/((?:api[_-]?key|password|access[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["']?)[^\s,"']+/gi, '$1[REDACTED]');
   return safe.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
 }
 
 export class Logger {
+  totalTokens = 0;
+
   constructor(
     private readonly sink: EventSink = event => {
       const details = event.data ? ` ${JSON.stringify(event.data)}` : '';
@@ -43,14 +49,15 @@ export class Logger {
   ) {}
 
   emit(type: string, message: string, data?: ActivityEvent['data']): void {
+    if (type === 'agent_end' && typeof data?.totalTokens === 'number') this.totalTokens += data.totalTokens;
     const safeData = data && Object.fromEntries(Object.entries(data).map(([key, value]) => [
       key, typeof value === 'string' ? redact(value, this.secrets) : value,
     ]));
     this.sink({ timestamp: new Date().toISOString(), type, message: redact(message, this.secrets), data: safeData });
   }
 
-  error(error: unknown): void {
+  error(error: unknown, stage?: string): void {
     const kind = error instanceof Error ? error.name : 'UnknownError';
-    this.emit('error', 'Operation failed; raw request details suppressed.', { kind, ...errorDiagnostic(error) });
+    this.emit('error', error instanceof ProjectLeaseError ? error.message : 'Operation failed; raw request details suppressed.', { kind, ...(stage && { stage }), ...errorDiagnostic(error) });
   }
 }

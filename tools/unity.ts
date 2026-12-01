@@ -3,11 +3,11 @@ import { realpath } from 'node:fs/promises';
 import type { Approve } from '../utils/approval.js';
 import { Logger } from '../utils/logger.js';
 import { Mutex } from '../utils/mutex.js';
-import type { ProjectFilesystem, ToolEvidence } from './filesystem.js';
+import { FilePolicyError, type ProjectFilesystem, type ToolEvidence } from './filesystem.js';
 
 type DiscoveredTool = Awaited<ReturnType<MCPServer['listTools']>>[number];
 export type UnityClient = Pick<MCPServerStreamableHttp, 'connect' | 'close' | 'listTools' | 'callToolResult' | 'readResource'>;
-export type UnityRole = 'programmer' | 'reviewer';
+export type UnityRole = 'programmer' | 'reviewer' | 'inspection';
 const inspectNames = new Set(['find_gameobjects', 'read_console', 'get_test_job']);
 const sceneReads = new Set(['get_hierarchy', 'get_active', 'get_build_settings', 'get_loaded_scenes']);
 const sceneWrites = new Set(['create', 'load', 'save']);
@@ -17,11 +17,14 @@ export function unityToolAllowed(name: string, args: Record<string, unknown>, ro
   // Tool annotations are hints, not authority. Unknown tools/actions fail closed.
   if (Object.keys(args).some(key => /instance|client_id|project_path/i.test(key) && args[key] != null)) return false;
   if (name === 'read_console') return args.action == null || args.action === 'get';
-  if (inspectNames.has(name) || name === 'run_tests') return true;
+  if (name === 'run_tests') return role !== 'inspection';
+  if (inspectNames.has(name)) return true;
   if (name === 'manage_scene') return sceneReads.has(String(args.action)) || (role === 'programmer' && sceneWrites.has(String(args.action)));
   if (name === 'manage_gameobject') return role === 'programmer' && objectWrites.has(String(args.action));
   return false;
 }
+
+class UnityPolicyError extends Error {}
 
 function isEffectful(name: string, args: Record<string, unknown>): boolean {
   return name === 'run_tests' || name === 'manage_gameobject' || (name === 'manage_scene' && !sceneReads.has(String(args.action)));
@@ -90,45 +93,50 @@ export class UnityConnection {
       !!value && typeof value === 'object' && 'data' in value &&
       !!value.data && typeof value.data === 'object' && 'projectRoot' in value.data && typeof value.data.projectRoot === 'string');
     if (!info || await realpath(info.data.projectRoot) !== this.filesystem.root) {
-      throw new Error('Unity MCP project identity does not match UNITY_PROJECT_PATH.');
+      throw new UnityPolicyError('Unity MCP project identity does not match UNITY_PROJECT_PATH.');
     }
   }
 
   async call(name: string, originalArgs: Record<string, unknown>, role: UnityRole): Promise<string> {
     return this.mutex.run(async () => {
-      if (this.closed || this.signal?.aborted) return JSON.stringify({ ok: false, error: 'Unity connection closed or cancelled.' });
+      const target = [originalArgs.action, originalArgs.path ?? originalArgs.name ?? originalArgs.target].filter(v => typeof v === 'string').join(' ').slice(0, 512);
+      const fail = (reason: string) => {
+        this.onEvidence({ tool: 'unity:' + name, target, outcome: 'failed', detail: reason });
+        return JSON.stringify({ ok: false, error: reason });
+      };
+      if (this.closed || this.signal?.aborted) return fail('Unity connection closed or cancelled.');
       const args = structuredClone(originalArgs);
       const definition = this.discovered.find(tool => tool.name === name);
       if (!definition || Object.keys(args).some(key => !(key in definition.inputSchema.properties)) ||
         JSON.stringify(args).length > 16000 || !unityToolAllowed(name, args, role)) {
-        return JSON.stringify({ ok: false, error: 'Tool or action denied by the Unity policy.' });
+        return fail('Tool, arguments or action denied by the Unity policy.');
       }
       try {
         const effectful = isEffectful(name, args);
-        if (effectful && this.testing) throw new Error('A Unity test job is pending. Poll it to completion before further modifications.');
+        if (effectful && this.testing) throw new UnityPolicyError('A Unity test job is pending. Poll it to completion before further modifications.');
         // Never allow MCP export paths, alternate routing, or paths outside Assets.
         for (const [key, value] of Object.entries(args)) {
           if (value == null) continue;
           if (/path|folder|directory/i.test(key)) {
-            if (typeof value !== 'string' || !value.startsWith('Assets/')) throw new Error('Unity asset paths must start with Assets/.');
+            if (typeof value !== 'string' || !value.startsWith('Assets/')) throw new UnityPolicyError('Unity asset paths must start with Assets/.');
             await this.filesystem.resolvePath(value, effectful);
           }
         }
         if (name === 'manage_scene' && sceneWrites.has(String(args.action))) {
-          if (typeof args.path !== 'string' || !args.path.startsWith('Assets/')) throw new Error('Scene operations require an explicit Assets/ path.');
-          if (args.name != null && (typeof args.name !== 'string' || !/^[\w -]+$/.test(args.name))) throw new Error('Scene name must be a plain name.');
+          if (typeof args.path !== 'string' || !args.path.startsWith('Assets/')) throw new UnityPolicyError('Scene operations require an explicit Assets/ path.');
+          if (args.name != null && (typeof args.name !== 'string' || !/^[\w -]+$/.test(args.name))) throw new UnityPolicyError('Scene name must be a plain name.');
         }
         if (name === 'read_console') { args.count = 100; args.page_size = 100; }
         if (name === 'manage_scene' && args.action === 'get_hierarchy') { args.page_size = 100; args.max_nodes = 100; }
         await this.verifyProject();
         if (effectful && !await this.approve({
           operation: name === 'run_tests' ? 'Run Unity tests (executes project code)' : 'Modify Unity resources',
-          target: `${name} (${this.filesystem.root})`,
+          target: `${name} ${target} (${this.filesystem.root})`,
           details: JSON.stringify(args),
-        })) return JSON.stringify({ ok: false, error: 'Human approval denied.' });
+        })) return fail('Human approval denied.');
         // Recheck identity after a potentially long human approval.
         if (effectful) await this.verifyProject();
-        if (this.signal?.aborted) throw new Error('Operation cancelled.');
+        if (this.signal?.aborted) throw new UnityPolicyError('Operation cancelled.');
         if (effectful) {
           for (const [key, value] of Object.entries(args)) {
             if (/path|folder|directory/i.test(key) && typeof value === 'string') await this.filesystem.resolvePath(value, true);
@@ -159,17 +167,18 @@ export class UnityConnection {
           this.filesystem.setMutationBlock();
         }
         const text = JSON.stringify(output);
-        this.onEvidence({ tool: `unity:${name}`, target: String(args.action ?? ''), outcome: failed ? 'failed' : 'succeeded', detail: text.slice(0, 12000) });
+        this.onEvidence({ tool: `unity:${name}`, target, mutation: effectful && name !== 'run_tests', outcome: failed ? 'failed' : 'succeeded', detail: failed ? 'Unity server reported an operation failure.' : text.slice(0, 12000) });
         return text.length > 24000 ? JSON.stringify({ truncated: true, note: 'Result incomplete; do not infer test success from a partial response.', preview: text.slice(0, 24000) }) : text;
-      } catch {
-        this.onEvidence({ tool: `unity:${name}`, target: '', outcome: 'failed', detail: 'Policy, project identity or transport failure; no success confirmed.' });
-        return JSON.stringify({ ok: false, error: 'Unity call failed or was blocked. Confirm project identity, allowed paths and pending test jobs.' });
+      } catch (error) {
+        return fail(error instanceof UnityPolicyError || error instanceof FilePolicyError
+          ? error.message : 'Unity transport or project verification failed. Check the connected Editor and retry.');
+
       }
     });
   }
 
   toolsFor(role: UnityRole): Tool[] {
-    return this.discovered.filter(tool => inspectNames.has(tool.name) || tool.name === 'run_tests' || tool.name === 'manage_scene' || (role === 'programmer' && tool.name === 'manage_gameobject')).map(discovered => {
+    return this.discovered.filter(tool => inspectNames.has(tool.name) || (role !== 'inspection' && tool.name === 'run_tests') || tool.name === 'manage_scene' || (role === 'programmer' && tool.name === 'manage_gameobject')).map(discovered => {
       // Convert the live server's schema using the SDK; constrain action enums per role.
       const definition = structuredClone(discovered);
       // Unknown arguments must not be forwarded to a future server implementation.

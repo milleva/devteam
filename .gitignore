@@ -7,3 +7,5 @@ coverage/
 memory/*
 !memory/.gitkeep
 *.tsbuildinfo
+
+runs/

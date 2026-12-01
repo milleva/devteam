@@ -1,3 +1,6 @@
+import { createInterface } from 'node:readline/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile, lstat } from 'node:fs/promises';
 import { setDefaultOpenAIKey, setTracingDisabled } from '@openai/agents';
 import { loadConfig } from './config/env.js';
 import { createOpenAITeam } from './agents/team.js';
@@ -11,22 +14,27 @@ import { developFeature } from './workflows/developFeature.js';
 
 export function parseArgs(args: string[]) {
   const task: string[] = [];
-  let planningOnly = false;
+  let mode: 'inspection' | 'planning' | 'development' | undefined;
+  let verbose = false;
   let help = false;
   let literal = false;
   for (const arg of args) {
     if (arg === '--' && !literal) { literal = true; continue; }
-    if (!literal && arg === '--plan') planningOnly = true;
+    if (!literal && arg === '--plan') mode = 'planning';
+    else if (!literal && arg === '--inspect') mode = 'inspection';
+    else if (!literal && arg === '--develop') mode = 'development';
+    else if (!literal && arg === '--verbose') verbose = true;
     else if (!literal && ['--help', '-h'].includes(arg)) help = true;
     else if (!literal && arg.startsWith('--')) throw new Error('Unknown option. Use --help for usage.');
     else task.push(arg);
   }
-  const text = task.join(' ').trim() || 'Design and create a new scene with a difficult platforming section';
+  const text = task.join(' ').trim();
   if (text.length > 20000) throw new Error('Task exceeds the 20,000 character limit.');
-  return { task: text, planningOnly, help };
+  return { task: text, mode, verbose, help };
 }
 
 export async function main(args = process.argv.slice(2)): Promise<void> {
+  let stage = 'startup';
   let logger = new Logger();
   let unity: UnityConnection | undefined;
   let release: (() => Promise<void>) | undefined;
@@ -41,8 +49,22 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     try {
       cli = parseArgs(args);
       if (cli.help) {
-        console.log('Usage: npm start -- [--plan] ["Your Unity feature"]\n--plan: inspect and propose only; no Unity connection or project writes.\nNormal runs use paid OpenAI calls. Tests and type checks are offline.');
+        console.log('Usage: npm start -- [--inspect|--plan|--develop] [--verbose] ["Your Unity feature"]\n--plan: inspect and propose only; no Unity connection or project writes.\nNormal runs use paid OpenAI calls. Tests and type checks are offline.');
         return;
+      }
+      if (!cli.task) {
+        if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Provide a task argument or run npm start in an interactive terminal.');
+        const terminal = createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          while (!cli.mode) {
+            const answer = (await terminal.question('Mode [1 inspection, 2 planning, 3 development]: ', { signal: controller.signal })).trim().toLowerCase();
+            if (['1', 'inspection'].includes(answer)) cli.mode = 'inspection';
+            if (['2', 'planning'].includes(answer)) cli.mode = 'planning';
+            if (['3', 'development'].includes(answer)) cli.mode = 'development';
+          }
+          cli.task = (await terminal.question('Task: ', { signal: controller.signal })).trim();
+          if (!cli.task || cli.task.length > 20000) throw new Error('Provide a task of 1–20,000 characters.');
+        } finally { terminal.close(); }
       }
       config = loadConfig();
     } catch (error) {
@@ -54,29 +76,60 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     logger = new Logger(undefined, [config.apiKey]);
     setTracingDisabled(true);
     setDefaultOpenAIKey(config.apiKey);
-    const planningOnly = cli.planningOnly || !config.unityProjectPath;
-    logger.emit('mode', planningOnly ? 'Planning-only mode: no project modifications.' : 'Development mode: human approval required for changes.');
+    const mode = cli.mode ?? (config.unityProjectPath ? 'development' : 'planning');
+    const planningOnly = mode !== 'development';
+    const inspection = mode === 'inspection';
+    logger.emit('mode', planningOnly ? mode + ' mode (read only).' : 'Development mode: human approval required for changes.');
     const approve = terminalApproval([config.apiKey], controller.signal);
     const mutex = new Mutex();
     const evidence: ToolEvidence[] = [];
     const onEvidence = (event: ToolEvidence) => {
       evidence.push(event);
-      if (event.outcome === 'failed') logger.emit('tool_failure', 'Tool operation failed or was denied.', { tool: event.tool });
+      logger.emit('operation', event.outcome === 'failed' ? event.detail : 'Succeeded', { tool: event.tool, target: event.target });
     };
+    stage = 'acquire project lock';
     if (config.unityProjectPath) release = await acquireProjectLease(config.unityProjectPath);
+    stage = 'initialize project filesystem';
     const filesystem = config.unityProjectPath ? await ProjectFilesystem.create(config.unityProjectPath, { approve, mutex, onEvidence, readOnly: planningOnly }) : undefined;
     const files = filesystem ? createFilesystemTools(filesystem, !planningOnly) : { read: [], write: [] };
-    unity = await UnityConnection.connect({ url: config.unityMcpUrl, filesystem, planningOnly, approve, mutex, logger, onEvidence, signal: controller.signal });
+    stage = 'connect Unity MCP';
+    unity = await UnityConnection.connect({ url: config.unityMcpUrl, filesystem, planningOnly: mode === 'planning', approve, mutex, logger, onEvidence, signal: controller.signal });
+    const programmerUnityTools = unity?.toolsFor('programmer') ?? [];
+    const readTools = inspection ? [...files.read, ...(unity?.toolsFor('inspection') ?? [])] : files.read;
+    logger.emit('tools', (planningOnly ? readTools : [...files.read, ...files.write, ...programmerUnityTools]).map(tool => tool.name).join(', ') || 'No project tools available.');
+    stage = 'configure agents';
     const team = createOpenAITeam({
-      config, logger, readTools: files.read, writeTools: files.write,
-      programmerUnityTools: unity?.toolsFor('programmer') ?? [], reviewerUnityTools: unity?.toolsFor('reviewer') ?? [],
+      config, logger, readTools, writeTools: files.write,
+      programmerUnityTools, reviewerUnityTools: unity?.toolsFor('reviewer') ?? [],
       evidence, signal: controller.signal,
     });
-    const result = await developFeature(cli.task, team, { maxFixRounds: config.maxDevIterations, planningOnly, logger });
-    console.log(redact(JSON.stringify(result, null, 2), [config.apiKey]));
-    if (result.status === 'needs_attention') process.exitCode = 2;
+    stage = 'run workflow';
+    const result = await developFeature(cli.task, team, {
+      maxFixRounds: config.maxDevIterations, planningOnly, inspection, logger,
+      approvePlan: async plan => {
+        if (!files.write.length && !programmerUnityTools.length) return false;
+        return approve({ operation: 'Approve implementation plan', target: plan.summary, details: 'Individual changes will each require approval.' });
+      },
+      unavailable: !planningOnly && !files.write.length && !programmerUnityTools.length ? 'Set UNITY_PROJECT_PATH to enable development tools.' : undefined,
+      progress: () => ({
+        mutations: evidence.filter(e => e.mutation && e.outcome === 'succeeded').length,
+        blockers: evidence.filter(e => e.outcome === 'failed').map(e => e.tool + ': ' + e.detail),
+      }),
+    });
+    stage = 'save run report';
+    const runId = randomUUID();
+    await mkdir('runs', { recursive: true, mode: 0o700 });
+    if (!(await lstat('runs')).isDirectory()) throw new Error('Unsafe report directory.');
+    const report = { runId, mode, durationMs: Math.round(performance.now() - start), totalTokens: logger.totalTokens, result,
+      operations: evidence.map(({ detail, ...fields }) => ({ ...fields, reason: fields.outcome === 'failed' ? detail : undefined })) };
+    const json = JSON.stringify(report, (_key, value) => typeof value === 'string' ? redact(value, [config.apiKey]) : value, 2);
+    const file = 'runs/' + runId + '.json';
+    await writeFile(file, json, { flag: 'wx', mode: 0o600 });
+    logger.emit('result', [result.status, result.reason, 'Report: ' + file].filter(Boolean).join(' — '), { totalTokens: logger.totalTokens });
+    if (cli.verbose) console.log(json);
+    if (result.status === 'needs_attention' || result.status === 'blocked') process.exitCode = 2;
   } catch (error) {
-    logger.error(error);
+    logger.error(error, stage);
     process.exitCode = controller.signal.aborted ? 130 : 1;
   } finally {
     try { await unity?.close(); } finally {

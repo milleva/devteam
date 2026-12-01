@@ -32,7 +32,7 @@ Blank optional values are treated as unset. URLs must use HTTP(S) without embedd
 ## Run
 
 ```bash
-# Default task: a difficult platforming section
+# Choose inspection, planning or development, then enter your task
 npm start
 
 # Custom feature
@@ -54,9 +54,9 @@ Without `UNITY_PROJECT_PATH`, the app automatically uses planning-only mode. Wit
 
 Every file create/overwrite, directory creation, Unity mutation and test launch displays a human approval request in the terminal. Type `yes` to approve that one operation. All other answers, EOF/noninteractive execution and cancellation deny it. File prompts show old/new previews and the proposed SHA-256; deny a truncated preview if you need more review. Approval is a host callback, never a tool parameter or something another model can grant. No `--yes` bypass is provided.
 
-Activity events go to stderr with UTC timestamps, stage, agent/tool names, elapsed time, token usage, QA findings and fix-round numbers. Final structured results go to stdout for human review. Logger sinks can later forward events to a dashboard; inputs, file contents and raw SDK errors are not activity logs. Known API credentials are redacted from terminal output. SDK tracing is disabled.
+Activity events go to stderr with UTC timestamps, stage, agent/tool names, elapsed time, token usage, QA findings and fix-round numbers. The terminal shows the plan, implementation and QA summaries. Each workflow result is saved under a unique ID in the ignored runs/ directory with owner-only file permissions. Pass --verbose for JSON on stdout. Reports contain task and model summaries, so treat them as private project data. Logger sinks can later forward events to a dashboard; inputs, file contents and raw SDK errors are not activity logs. Known API credentials are redacted from terminal output. SDK tracing is disabled.
 
-Exit codes: `0` for a completed plan or QA-approved result, `2` for unresolved QA/acceptance criteria at the limit, `1` for configuration/execution failure, `130` for interrupted execution. QA approval always still requires human review. Partial modifications may remain after a failure or cancellation; inspect the project before restarting.
+Exit codes: `0` for a completed plan or QA-approved result, `2` for blocked development, a declined plan or unresolved QA, `1` for configuration/execution failure, `130` for interrupted execution. QA approval always still requires human review. Partial modifications may remain after a failure or cancellation; inspect the project before restarting.
 
 ## Architecture
 
@@ -77,11 +77,13 @@ devteam/
 └── index.ts
 ```
 
-- **Game Architect:** reads project files; returns requirements, implementation steps, exact acceptance criteria and constraints. Has no write or Unity tools.
+- **Game Architect:** reads project files; returns requirements, implementation steps, exact acceptance criteria and constraints. In inspection mode it can also inspect Unity using read-only tools.
 - **Unity Programmer:** inspects source before editing; receives filesystem writes and approved Unity operations; separates completed changes from proposals and reports test evidence and limitations.
 - **QA Reviewer:** reads actual files and Unity state; can request a test launch with approval; returns structured issues, criterion-by-criterion results and test evidence. Cannot edit source, mutate scenes or invoke the programmer.
 
-Workflow: architect → initial programmer → reviewer → up to N programmer/reviewer fix rounds → human review. `MAX_DEV_ITERATIONS=3` permits at most four programmer runs and four QA runs. Each run has its own SDK model-turn budget. Planning runs all three roles once and does not attempt implementation fixes. The original task, plan, current implementation, previous reports and bounded host tool evidence are supplied between invocations. Provider inputs are detached copies so an adapter cannot mutate the workflow's requirements.
+Inspection (--inspect) stops after the architect reports findings. Development requires explicit terminal approval of the plan before any implementation. Zero confirmed changes in a programmer round or repeated unresolved QA findings stop development early.
+
+Workflow: architect → plan approval → initial programmer → reviewer → up to N programmer/reviewer fix rounds → human review. `MAX_DEV_ITERATIONS=3` permits at most four programmer runs and four QA runs. Each run has its own SDK model-turn budget. Planning runs all three roles once and does not attempt implementation fixes. The original task, plan, current implementation, previous reports and bounded host tool evidence are supplied between invocations. Provider inputs are detached copies so an adapter cannot mutate the workflow's requirements.
 
 `approved: true` alone cannot stop the loop: every original criterion must have exactly one `met` result, no issues may remain, and no reported test may have failed. Missing/unverified criteria exhaust the configured limit and require attention. Output schemas are validated again by the workflow. Models are instructed to distinguish unavailable/not-run tests from actual success; structured output does not independently prove their factual claims.
 
@@ -154,7 +156,7 @@ Current limitations:
 - Unity executes existing project/editor scripts during ordinary editing and tests. Only use trusted projects and approve operations you understand. No arbitrary code execution MCP entrypoint is exposed to agents.
 - File writes are not transactional across files; an OS/I/O failure can leave a partial write. There is no rollback, Git commit, auto-staging or persistent resume. Use your game's version control before starting work.
 - Read/search/list output is bounded but has no general pagination yet. Large/binary assets need dedicated Unity tools. File writes protect common sensitive paths; they are not a complete secret scanner for credentials embedded in ordinary source files.
-- Plans, reports and host tool evidence live in memory only. Large tasks/history can reach model context limits. Fix and turn limits bound work but are not dollar/token budgets. A model/API failure stops the run, preserving whatever approved changes already completed.
+- Raw tool evidence stays in memory. Saved reports contain structured agent results and operation metadata. Large tasks/history can reach model context limits. Fix and turn limits bound work but are not dollar/token budgets. A model/API failure stops the run, preserving whatever approved changes already completed.
 - MCP supports Streamable HTTP only. Legacy SSE, stdio, authenticated remote servers and automatic installation are not included. Pending Unity test jobs are not cancelled by closing the MCP connection; verify the Editor before restarting after interruption.
 
 Next milestones: a live integration smoke test in a disposable Unity project; richer inspectable diffs and atomic file replacement; exact test-evidence validation and compilation status tools; explicit multi-instance routing; resumable approved work and persistent project memory; provider adapters and cost budgets; more reviewed Unity tools.

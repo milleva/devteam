@@ -25,6 +25,7 @@ export interface ToolEvidence {
   target: string;
   outcome: 'succeeded' | 'failed';
   detail: string;
+  mutation?: boolean;
 }
 
 export class ProjectFilesystem {
@@ -97,12 +98,12 @@ export class ProjectFilesystem {
     return this.mutex.run(async () => {
       try {
         const data = await action();
-        this.onEvidence({ tool: name, target, outcome: 'succeeded', detail: 'Operation completed.' });
+        this.onEvidence({ tool: name, target, mutation: name === 'write_file' || name === 'create_directory', outcome: 'succeeded', detail: 'Operation completed.' });
         return { ok: true, data };
       } catch (error) {
         const code = error instanceof FilePolicyError ? error.code : (error as NodeJS.ErrnoException).code ?? 'IO_ERROR';
         const message = error instanceof FilePolicyError ? error.message : 'Filesystem operation failed. Check the relative path and permissions.';
-        this.onEvidence({ tool: name, target, outcome: 'failed', detail: code });
+        this.onEvidence({ tool: name, target, outcome: 'failed', detail: code + ': ' + message });
         return { ok: false, error: { code, message } };
       }
     });
