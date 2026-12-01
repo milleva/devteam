@@ -11,6 +11,10 @@ if (!model) {
   throw new Error('GPT_MODEL is not configured')
 }
 
+if (!process.env.OPENAI_API_KEY) {
+  throw new Error('Missing OPENAI_API_KEY in .env')
+}
+
 const programmer = new Agent({
   name: 'Unity Programmer',
   model,
