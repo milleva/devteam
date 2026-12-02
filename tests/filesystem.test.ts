@@ -88,3 +88,15 @@ test('file size and search limits are enforced', async t => {
   assert.equal(search.ok, true);
   if (search.ok) { assert.equal(search.data.matches.length, 100); assert.equal(search.data.truncated, true); }
 });
+
+test('large prefab metadata, byte range and bounded search remain accessible after TOO_LARGE', async t => {
+  const root=await mkdtemp(path.join(tmpdir(),'devteam-range-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  await mkdir(path.join(root,'Assets'));const file='Assets/Large.prefab';
+  await writeFile(path.join(root,file),'x'.repeat(MAX_FILE_BYTES)+'Needle');
+  const fs=await ProjectFilesystem.create(root);
+  assert.equal((await fs.readFile(file)).ok,false);
+  const info=await fs.inspectFile(file,'get_file_info');assert.ok(info.ok && info.data.bytes===MAX_FILE_BYTES+6);
+  const range=await fs.inspectFile(file,'read_file_range',MAX_FILE_BYTES,6);assert.ok(range.ok && range.data.content==='Needle');
+  const found=await fs.inspectFile(file,'search_file_content',MAX_FILE_BYTES,6,'Needle');assert.ok(found.ok && found.data.byteOffsets?.[0]===MAX_FILE_BYTES);
+  assert.equal((await fs.inspectFile('../outside.cs','read_file_range')).ok,false);
+});

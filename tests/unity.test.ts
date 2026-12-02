@@ -177,3 +177,44 @@ test('live primitive components and property mismatch remain visible despite suc
   assert.deepEqual(snapshot.observed.mismatches, ['tag']);
   assert.equal(snapshot.verified, false);
 });
+
+test('semantic prefab instantiation resolves actual path, checks scene, requests approval and verifies a new ID', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  const oldList = f.client.listTools;
+  f.client.listTools = async () => {
+    const list = await oldList();
+    const props = (keys:string[]) => Object.fromEntries(keys.map(k => [k,{type:'string'}]));
+    Object.assign(list.find(d=>d.name==='find_gameobjects')!.inputSchema.properties,props(['search_term','search_method']));
+    list.find(d=>d.name==='manage_gameobject')!.inputSchema.properties.prefab_path = {type:'string'};
+    return [...list,{name:'manage_asset', inputSchema:{type:'object',properties:props(['action','path','filter_type','search_pattern','page_size','generate_preview']),required:[],additionalProperties:false}}];
+  };
+  const oldResource = f.client.readResource;
+  f.client.readResource = async uri => uri.endsWith('/42') ? {contents:[{uri,text:JSON.stringify({success:true,data:{instanceID:42,name:'Common',componentTypes:['Transform']}})}]} : oldResource(uri);
+  const assetPath = 'Assets/MyAssets/GameObjects/Common.prefab';
+  let created = false;
+  let approved = false;
+  let ambiguous = true;
+  let prompts = 0;
+  let creates = 0;
+  f.client.callToolResult = async (name,args) => {
+    let data:unknown;
+    if(name==='manage_asset') data={totalAssets:ambiguous?2:1,assets:(ambiguous?[assetPath,'Assets/Other/Common.prefab']:[assetPath]).map(path=>({path}))};
+    if(name==='manage_scene') data={path:'Assets/Test.unity',handle:123,isDirty:created};
+    if(name==='find_gameobjects') data={instanceIDs:created?[11,42]:[11]};
+    if(name==='manage_gameobject'){
+      assert.ok(approved); creates++;
+      assert.deepEqual(args,{action:'create',name:'Common',prefab_path:assetPath});
+      created=true; data={instanceID:42,scenePath:'Assets/Test.unity'};
+    }
+    return {content:text({success:true,data})};
+  };
+  const unity=await UnityConnection.connect({...f.options,approve:async request=>{prompts++;assert.match(request.details,/Test.unity/);return approved;}});assert.ok(unity);t.after(()=>unity.close());
+  const op=unity.toolsFor('programmer').find(t=>t.name==='instantiate_prefab');assert.ok(op?.type==='function');
+  assert.ok(!unity.toolsFor('reviewer').some(t=>t.name==='instantiate_prefab'));
+  const invoke=()=>op.invoke(new RunContext(undefined),JSON.stringify({prefab:'Common'}));
+  await invoke();assert.equal(prompts,0);
+  ambiguous=false;await invoke();assert.equal(prompts,1);assert.equal(creates,0);
+  approved=true;await invoke();assert.equal(creates,1);
+  const instance=(await unity.currentState()).objects[0];
+  assert.equal(instance?.observed?.state.instanceID,42);assert.equal(instance?.verified,true);assert.equal(instance?.prefabPath,assetPath);
+});

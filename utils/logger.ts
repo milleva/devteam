@@ -10,7 +10,7 @@ export type EventSink = (event: ActivityEvent) => void;
 
 export function errorDiagnostic(error: unknown): ActivityEvent['data'] {
   const data: NonNullable<ActivityEvent['data']> = {};
-  const knownCodes = new Set(['model_not_found', 'invalid_api_key', 'insufficient_quota', 'rate_limit_exceeded', 'invalid_json_schema', 'invalid_function_parameters', 'unsupported_parameter', 'unsupported_value', 'invalid_value', 'context_length_exceeded', 'ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET']);
+  const knownCodes = new Set(['RUN_TOKEN_BUDGET', 'model_not_found', 'invalid_api_key', 'insufficient_quota', 'rate_limit_exceeded', 'invalid_json_schema', 'invalid_function_parameters', 'unsupported_parameter', 'unsupported_value', 'invalid_value', 'context_length_exceeded', 'ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET']);
   let current = error;
   for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
     const item = current as Record<string, unknown>;
@@ -19,7 +19,8 @@ export function errorDiagnostic(error: unknown): ActivityEvent['data'] {
     if (typeof item.param === 'string' && /^(model|text\.format(?:\.[a-z_]+)*|tools(?:\[\d+\]|\.\d+)?(?:\.[a-z_]+)*|parallel_tool_calls|temperature|reasoning(?:\.[a-z_]+)*)$/.test(item.param)) data.parameter = item.param;
     current = item.cause;
   }
-  if (data.code === 'model_not_found' || data.status === 404) data.hint = 'Check that the configured API model ID exists and your API project has access.';
+  if (data.code === 'RUN_TOKEN_BUDGET') data.hint = 'Configured MAX_RUN_TOKENS reached.';
+  else if (data.code === 'model_not_found' || data.status === 404) data.hint = 'Check that the configured API model ID exists and your API project has access.';
   else if (data.status === 401) data.hint = 'Check OPENAI_API_KEY and the API project credentials.';
   else if (data.status === 429) data.hint = 'Check API quota, billing and rate limits.';
   else if (data.status === 400) data.hint = 'The API rejected the request. Check the reported parameter and model capabilities.';

@@ -5,7 +5,9 @@ export function createProgrammer(model: string, tools: Tool[]) {
   return new Agent({
     name: 'Unity Programmer', model, tools, outputType: implementationSchema,
     modelSettings: { parallelToolCalls: false },
-    instructions: `You are a senior Unity 2D programmer.
+    instructions: `Prefer semantic Unity inspection and existing assets. Avoid whole prefab or scene YAML. Reuse shared evidence, avoid repeating identical calls, and recover from ENOENT or TOO_LARGE with find_prefab, get_file_info or bounded reads. Default to 2D physics (BoxCollider2D, CircleCollider2D, Rigidbody2D). Keep the scope of simple requests narrow.
+You are a senior Unity 2D programmer.
+In direct mode take the shortest reliable path. For a requested prefab use instantiate_prefab directly; it resolves the asset, prompts and verifies. Do not inspect unrelated files or save unless requested. After a denied mutation stop and report it.
 For an empty GameObject create by name and omit primitive_type. Inspect the returned live snapshot including componentTypes and mismatches before reporting completion. Editor changes and file writes must be reported separately.
 Read existing files before proposing writes. Follow project conventions, the original task, architectural plan and acceptance criteria.
 Use the available filesystem and Unity tools to implement the feature, then fix issues in the supplied review history.

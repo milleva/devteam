@@ -1,3 +1,5 @@
+import { libraryTools } from './unityLibrary.js';
+import { z } from 'zod';
 import { decode, findIds, observe, payloads, type ObjectProbe } from './unityVerification.js';
 import { MCPServerStreamableHttp, mcpToFunctionTool, type MCPServer, type Tool } from '@openai/agents';
 import { realpath } from 'node:fs/promises';
@@ -12,11 +14,14 @@ export type UnityRole = 'programmer' | 'reviewer' | 'inspection';
 const inspectNames = new Set(['find_gameobjects', 'read_console', 'get_test_job']);
 const sceneReads = new Set(['get_hierarchy', 'get_active', 'get_build_settings', 'get_loaded_scenes']);
 const sceneWrites = new Set(['create', 'load', 'save']);
-const objectWrites = new Set(['create', 'modify', 'delete', 'duplicate', 'move']);
+const objectWrites = new Set(['create', 'modify', 'delete', 'duplicate', 'move', 'move_relative']);
 
 export function unityToolAllowed(name: string, args: Record<string, unknown>, role: UnityRole): boolean {
   // Tool annotations are hints, not authority. Unknown tools/actions fail closed.
   if (Object.keys(args).some(key => /instance|client_id|project_path/i.test(key) && args[key] != null)) return false;
+  if (name === 'manage_asset') return args.action === 'search' && args.filter_type === 'Prefab' && args.generate_preview === false;
+  if (name === 'manage_prefabs') return args.action === 'get_info';
+  if (name === 'manage_components') return role === 'programmer' && args.action === 'add' && args.search_method === 'by_id' && Number.isInteger(args.target) && ['BoxCollider2D','CircleCollider2D','Rigidbody2D','SpriteRenderer'].includes(String(args.component_type)) && Object.keys(args).every(k => ['action','search_method','target','component_type'].includes(k));
   if (name === 'read_console') return args.action == null || args.action === 'get';
   if (name === 'run_tests') return role !== 'inspection';
   if (inspectNames.has(name)) return true;
@@ -28,7 +33,7 @@ export function unityToolAllowed(name: string, args: Record<string, unknown>, ro
 class UnityPolicyError extends Error {}
 
 function isEffectful(name: string, args: Record<string, unknown>): boolean {
-  return name === 'run_tests' || name === 'manage_gameobject' || (name === 'manage_scene' && !sceneReads.has(String(args.action)));
+  return name === 'manage_components' || name === 'run_tests' || name === 'manage_gameobject' || (name === 'manage_scene' && !sceneReads.has(String(args.action)));
 }
 
 export class UnityConnection {
@@ -38,7 +43,7 @@ export class UnityConnection {
     try {
       await this.verifyProject();
       const observed = await observe(this.client, probe);
-      return { target: probe.name, observed, persistence: 'Editor state; saving not established', verified: observed.mismatches.length === 0 };
+      return { target: probe.name, observed, prefabPath: typeof probe.args.prefab_path === 'string' ? probe.args.prefab_path : undefined, persistence: 'Editor state; saving not established', verified: observed.mismatches.length === 0 };
     } catch {
       return { target: probe.name, verified: false, persistence: 'unknown', reason: 'Object identity or live state could not be verified' };
     }
@@ -140,7 +145,7 @@ export class UnityConnection {
         for (const [key, value] of Object.entries(args)) {
           if (value == null) continue;
           if (/path|folder|directory/i.test(key)) {
-            if (typeof value !== 'string' || !value.startsWith('Assets/')) throw new UnityPolicyError('Unity asset paths must start with Assets/.');
+            if (typeof value !== 'string' || !(value.startsWith('Assets/') || (name === 'manage_asset' && value === 'Assets'))) throw new UnityPolicyError('Unity asset paths must start with Assets/.');
             await this.filesystem.resolvePath(value, effectful);
           }
         }
@@ -151,10 +156,25 @@ export class UnityConnection {
         if (name === 'read_console') { args.count = 100; args.page_size = 100; }
         if (name === 'manage_scene' && args.action === 'get_hierarchy') { args.page_size = 100; args.max_nodes = 100; }
         await this.verifyProject();
+        const prefabCreate = name === 'manage_gameobject' && args.action === 'create' && typeof args.prefab_path === 'string' && !args.save_as_prefab;
+        const activeScene = async () => {
+          const result = decode(await this.client.callToolResult('manage_scene', {action:'get_active'}));
+          const scene = z.object({ handle:z.number().optional(), path:z.string(), name:z.string().optional() }).safeParse(result.data);
+          if (!result.acknowledged || !scene.success || (!scene.data.path && scene.data.handle === undefined)) throw new UnityPolicyError('Active scene identity unavailable.');
+          return JSON.stringify(scene.data);
+        };
+        const targetScene = prefabCreate ? await activeScene() : undefined;
+        let probe: ObjectProbe | undefined;
+        if (name === 'manage_gameobject' && args.action === 'create' && typeof args.name === 'string') {
+          const before = await findIds(this.client, args.name).catch(() => null);
+          probe = { name: args.name, before, args, prefabReceiptVerified: prefabCreate ? false : undefined };
+          if (prefabCreate && before === null) throw new UnityPolicyError('Cannot establish existing instances. Inspect the scene before retrying.');
+          await this.verifyProject();
+        }
         if (effectful && !await this.approve({
           operation: name === 'run_tests' ? 'Run Unity tests (executes project code)' : 'Modify Unity resources',
           target: `${name} ${target} (${this.filesystem.root})`,
-          details: JSON.stringify(args),
+          details: JSON.stringify({ ...args, targetScene, existingInstances:probe?.before }),
         })) return fail('Human approval denied.');
         // Recheck identity after a potentially long human approval.
         if (effectful) await this.verifyProject();
@@ -169,18 +189,17 @@ export class UnityConnection {
           this.testing = true;
           this.filesystem.setMutationBlock('Unity tests may still be running. Poll the current test job before writing.');
         }
-        let probe: ObjectProbe | undefined;
-        if (name === 'manage_gameobject' && args.action === 'create' && typeof args.name === 'string') {
-          const before = await findIds(this.client, args.name).catch(() => null);
-          probe = { name: args.name, before, args };
-          this.probes.push(probe);
-          await this.verifyProject();
-        }
+        if (targetScene && await activeScene() !== targetScene) throw new UnityPolicyError('Active scene changed during approval. Retry in the intended scene.');
+        if (probe) this.probes.push(probe);
         const fullResult = await this.client.callToolResult(name, args, undefined, { signal: this.signal });
         const output = fullResult.content;
         const { failed, acknowledged, values: parsed, data } = decode(fullResult);
         if (probe) {
           if (acknowledged && data && typeof data === 'object' && 'instanceID' in data && typeof data.instanceID === 'number') probe.id = data.instanceID;
+          if (prefabCreate && targetScene) {
+            probe.prefabReceiptVerified = acknowledged && !!data && typeof data === 'object' &&
+              'scenePath' in data && data.scenePath === JSON.parse(targetScene).path && probe.id !== undefined;
+          }
           const snapshot = await this.snapshot(probe);
           const confirmed = !!snapshot.observed;
           if (failed && !confirmed) this.probes = this.probes.filter(item => item !== probe);
@@ -203,7 +222,7 @@ export class UnityConnection {
           this.filesystem.setMutationBlock();
         }
         const text = JSON.stringify(fullResult.structuredContent ?? output);
-        this.onEvidence({ tool: `unity:${name}`, target, approved: effectful || undefined, mutation: effectful && acknowledged && name !== 'run_tests', outcome: (failed || (effectful && !acknowledged)) ? 'failed' : 'succeeded', detail: failed ? 'Unity server reported an operation failure.' : text.slice(0, 12000) });
+        this.onEvidence({ tool: `unity:${name}`, target, approved: effectful || undefined, mutation: effectful && acknowledged && name !== 'run_tests', outcome: (failed || (effectful && !acknowledged)) ? 'failed' : 'succeeded', detail: failed ? 'Unity server reported an operation failure.' : effectful && !acknowledged ? 'Unity did not acknowledge the operation.' : text.slice(0, 2400) });
         return text.length > 24000 ? JSON.stringify({ truncated: true, note: 'Result incomplete; do not infer test success from a partial response.', preview: text.slice(0, 24000) }) : text;
       } catch (error) {
         return fail(error instanceof UnityPolicyError || error instanceof FilePolicyError
@@ -214,7 +233,17 @@ export class UnityConnection {
   }
 
   toolsFor(role: UnityRole): Tool[] {
-    return this.discovered.filter(tool => inspectNames.has(tool.name) || (role !== 'inspection' && tool.name === 'run_tests') || tool.name === 'manage_scene' || (role === 'programmer' && tool.name === 'manage_gameobject')).map(discovered => {
+    const semantic = libraryTools({
+      supports: (name, ...keys) => this.discovered.some(d => d.name === name && keys.every(k => k in d.inputSchema.properties)),
+      call: this.call.bind(this),
+      object: id => this.mutex.run(async () => {
+        await this.verifyProject();
+        const resource = await this.client.readResource('mcpforunity://scene/gameobject/' + id);
+        const result = z.object({ success:z.literal(true), data:z.object({instanceID:z.literal(id),name:z.string(),componentTypes:z.array(z.string()),path:z.string().optional(),transform:z.unknown().optional()}) }).safeParse(payloads(resource.contents)[0]);
+        return result.success ? result.data.data : {error:'Object unavailable. Check instance ID.'};
+      }),
+    },role);
+    const raw = this.discovered.filter(tool => inspectNames.has(tool.name) || (role !== 'inspection' && tool.name === 'run_tests') || tool.name === 'manage_scene' || (role === 'programmer' && tool.name === 'manage_gameobject')).map(discovered => {
       // Convert the live server's schema using the SDK; constrain action enums per role.
       const definition = structuredClone(discovered);
       // Unknown arguments must not be forwarded to a future server implementation.
@@ -229,6 +258,7 @@ export class UnityConnection {
       };
       return mcpToFunctionTool(definition, server, false, { toolNameOverride: `unity_${definition.name}`, errorFunction: () => 'Unity tool failed; raw details suppressed.' });
     });
+    return [...semantic,...raw];
   }
 
   async close(): Promise<void> {

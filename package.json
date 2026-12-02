@@ -4,6 +4,7 @@
   "description": "A modular, safety-conscious AI development team for Unity",
   "scripts": {
     "start": "node --import tsx index.ts",
+    "unity:diagnose": "node --import tsx tools/diagnoseUnity.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
     "check": "npm run typecheck && npm test"

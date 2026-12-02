@@ -104,7 +104,7 @@ export class ProjectFilesystem {
         return { ok: true, data };
       } catch (error) {
         const code = error instanceof FilePolicyError ? error.code : (error as NodeJS.ErrnoException).code ?? 'IO_ERROR';
-        const message = error instanceof FilePolicyError ? error.message : 'Filesystem operation failed. Check the relative path and permissions.';
+        const message = error instanceof FilePolicyError ? error.message : code === 'ENOENT' ? 'Path not found. Use find_prefab or list_project_files to resolve it.' : 'Filesystem operation failed. Check the relative path and permissions.';
         this.onEvidence({ tool: name, target, outcome: 'failed', detail: code + ': ' + message });
         return { ok: false, error: { code, message } };
       }
@@ -118,15 +118,44 @@ export class ProjectFilesystem {
     try {
       const info = await handle.stat();
       if (!info.isFile() || info.nlink > 1) throw new FilePolicyError('FILE_TYPE_DENIED', 'Only regular, singly linked files can be read.');
-      if (info.size > MAX_FILE_BYTES) throw new FilePolicyError('TOO_LARGE', 'File exceeds the 256 KiB limit.');
+      if (info.size > MAX_FILE_BYTES) throw new FilePolicyError('TOO_LARGE', 'File exceeds 256 KiB. Use prefab/scene inspection, read_file_range or search_file_content.');
       // Fixed buffer also bounds concurrent file growth.
       const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      if (bytesRead > MAX_FILE_BYTES) throw new FilePolicyError('TOO_LARGE', 'File exceeds the 256 KiB limit.');
+      if (bytesRead > MAX_FILE_BYTES) throw new FilePolicyError('TOO_LARGE', 'File exceeds 256 KiB. Use prefab/scene inspection, read_file_range or search_file_content.');
       const text = buffer.subarray(0, bytesRead).toString('utf8');
       if (text.includes('\0')) throw new FilePolicyError('BINARY_FILE', 'Binary file content is denied.');
       return text;
     } finally { await handle.close(); }
+  }
+
+  inspectFile(file: string, operation: 'get_file_info' | 'read_file_range' | 'search_file_content', offset = 0, length = 4096, query = '') {
+    return this.result(operation, file, async () => {
+      const target = await this.resolvePath(file);
+      if (!readableExtensions.has(path.extname(target).toLowerCase())) throw new FilePolicyError('FILE_TYPE_DENIED', 'Unsupported file type.');
+      const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.nlink !== 1) throw new FilePolicyError('FILE_TYPE_DENIED','Expected a regular singly linked file.');
+        if (operation === 'get_file_info') return {path:file, bytes:info.size};
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1 || length > 16384) throw new FilePolicyError('INVALID_RANGE','Use a byte offset and up to 16384 bytes.');
+        const buffer = Buffer.alloc(operation === 'search_file_content' ? MAX_FILE_BYTES : length);
+        const {bytesRead} = await handle.read(buffer,0,buffer.length,offset);
+        const bytes = buffer.subarray(0,bytesRead);
+        if (bytes.includes(0)) throw new FilePolicyError('BINARY_FILE','Binary file content denied.');
+        const nextOffset = offset + bytesRead < info.size ? offset + bytesRead : null;
+        if (operation === 'read_file_range') return {path:file, offset, nextOffset, content:bytes.toString()};
+        if (!query || query.length > 200) throw new FilePolicyError('INVALID_QUERY','Provide up to 200 characters.');
+        const needle = Buffer.from(query);
+        const matches: number[] = [];
+        let index = bytes.indexOf(needle);
+        while (index >= 0 && matches.length < 50) {
+          matches.push(offset + index);
+          index = bytes.indexOf(needle,index + needle.length);
+        }
+        return {path:file, byteOffsets:matches, nextOffset:index >= 0 ? offset + index : nextOffset === null ? null : nextOffset - needle.length + 1};
+      } finally { await handle.close(); }
+    });
   }
 
   listProjectFiles(directory: string) {
@@ -243,9 +272,20 @@ export class ProjectFilesystem {
 
 export function createFilesystemTools(filesystem: ProjectFilesystem, writable: boolean) {
   const listProjectFiles = tool({ name: 'list_project_files', description: 'List at most 200 accessible Unity project entries. Use an empty directory for the root.', parameters: z.object({ directory: z.string().max(512) }), execute: ({ directory }) => filesystem.listProjectFiles(directory) });
-  const readFile = tool({ name: 'read_file', description: 'Read a supported project text file, up to 256 KiB.', parameters: z.object({ path: z.string().max(512) }), execute: ({ path }) => filesystem.readFile(path) });
+  const readFile = tool({ name: 'read_file', description: 'Read a supported project text file, up to 256 KiB.', parameters: z.object({ path: z.string().max(512) }), execute: async ({ path }) => {
+    const result = await filesystem.readFile(path);
+    if (!result.ok || result.data.content.length <= 12000) return result;
+    return {ok:true,data:{path,content:result.data.content.slice(0,12000),truncated:true,suggestion:'Use read_file_range for additional bytes or semantic Unity inspection.'}};
+  } });
   const searchProjectFiles = tool({ name: 'search_project_files', description: 'Bounded literal content search; excludes generated and sensitive paths.', parameters: z.object({ directory: z.string().max(512), query: z.string().min(1).max(200) }), execute: ({ directory, query }) => filesystem.searchProjectFiles(directory, query) });
   const writeFile = tool({ name: 'write_file', description: 'Propose writing a supported text asset under Assets. The host asks the human before every create/overwrite. Parent directory must exist.', parameters: z.object({ path: z.string().max(512), content: z.string().max(MAX_FILE_BYTES) }), execute: ({ path, content }) => filesystem.writeFile(path, content) });
   const createDirectory = tool({ name: 'create_directory', description: 'Propose creating a directory under Assets; human approval is required.', parameters: z.object({ directory: z.string().max(512) }), execute: ({ directory }) => filesystem.createDirectory(directory) });
-  return { read: [listProjectFiles, readFile, searchProjectFiles], write: writable ? [writeFile, createDirectory] : [] };
+  const pathInput = z.string().max(512);
+  const offset = z.number().int().nonnegative();
+  const extra = [
+    tool({name:'get_file_info',description:'Get byte size without reading contents.',parameters:z.object({path:pathInput}),execute:a=>filesystem.inspectFile(a.path,'get_file_info')}),
+    tool({name:'read_file_range',description:'Read a bounded UTF-8 byte window.',parameters:z.object({path:pathInput,offset,length:z.number().int().min(1).max(16384)}),execute:a=>filesystem.inspectFile(a.path,'read_file_range',a.offset,a.length)}),
+    tool({name:'search_file_content',description:'Search a bounded file window and return byte offsets and continuation.',parameters:z.object({path:pathInput,offset,query:z.string().min(1).max(200)}),execute:a=>filesystem.inspectFile(a.path,'search_file_content',a.offset,4096,a.query)}),
+  ];
+  return { read: [listProjectFiles, readFile, searchProjectFiles,...extra], write: writable ? [writeFile, createDirectory] : [] };
 }

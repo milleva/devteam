@@ -135,6 +135,9 @@ Discovered tools are filtered by a reviewed policy rather than trusting MCP `rea
 | `manage_gameobject` | Approved `create`, `modify`, `delete`, `duplicate`, `move` | Unavailable |
 | `run_tests` | Approved launch | Approved launch |
 | `get_test_job` | Poll results | Poll results |
+| manage_asset / manage_prefabs | Scoped prefab search / metadata | Scoped prefab search / metadata |
+| manage_components | Approved built-in component add | Unavailable |
+| batch_execute | Unavailable | Unavailable |
 | All other tools | Unavailable | Unavailable |
 
 Scene changes require explicit `Assets/` paths. Asset path arguments are checked against the filesystem policy. Per-call project/instance overrides, console clearing, batch calls, arbitrary code execution and script manipulation through MCP are blocked. C# source changes use the filesystem tools. Tool names/action schemas vary by Coplay version; unavailable tools are omitted, and unknown actions fail closed. An unavailable server falls back to filesystem-only development. A reachable server that cannot identify the correct project is also disabled.
@@ -164,3 +167,20 @@ Next milestones: a live integration smoke test in a disposable Unity project; ri
 ## Local agent monitor
 
 During `npm start`, open http://127.0.0.1:4317 in a browser. The React view shows each agent as Running or Idle and refreshes twice a second. Tasks and approvals stay in the CLI. The monitor closes when the CLI exits. If another process occupies port 4317 the CLI prints a notice and continues.
+
+## Simple Unity tasks
+
+Choose **4 direct** at startup or supply a task with the CLI flag:
+
+```bash
+npm run unity:diagnose
+npm start -- --direct "Instantiate Common.prefab once in the current scene. Leave the scene unsaved."
+```
+
+Discovery prints the eight relevant live MCP schemas and the app's permission classifications without calling a model or editing the project. Direct mode runs the programmer with the same per-operation approval prompts, monitor and private run reports. Its result distinguishes verified Editor changes, acknowledged operations requiring review, and blocked execution. The ordinary development workflow still includes plan approval and QA.
+
+The semantic tools resolve assets through Unity search, inspect prefab metadata, inspect the active scene and individual GameObjects, instantiate a prefab, create an empty object, add an approved built-in component, and explicitly save a scene. Ambiguous asset names require an exact project path. Prefab instantiation compares the scene identity across approval and compares object IDs and components before reporting the observed new object. It does not save. Component additions through the new wrapper are limited to BoxCollider2D, CircleCollider2D, Rigidbody2D and SpriteRenderer. Generic batch dispatch remains disabled.
+
+Use get_file_info, read_file_range or search_file_content for large authorized text files. Byte-range reads cap at 16 KiB; single-file searches scan 256 KiB per call with continuation offsets. Prefer semantic Unity tools for prefab and scene operations.
+
+Optional MAX_RUN_TOKENS limits a workflow using cumulative provider-reported usage. The default 0 disables the budget. The non-streaming provider checks before each new model call; the last response may exceed the threshold. This does not impose a hard billing ceiling. Actual cost and duration depend on the task and model.

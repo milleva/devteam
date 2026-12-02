@@ -57,3 +57,16 @@ test('all three roles run with real SDK parsing, tools and logging using an offl
   assert.ok(events.some(event => event.type === 'tool_end'));
   assert.ok(events.some(event => event.data?.totalTokens === 30));
 });
+
+test('budget is shared across roles and stops before another model call', async () => {
+  const {budgetedProvider}=await import('../agents/budget.js');
+  let requests=0;
+  const provider=budgetedProvider(10,{getModel:()=>({
+    async getResponse(){requests++;return {usage:new Usage({totalTokens:12}),output:[]};},
+    async *getStreamedResponse(){throw new Error('unused');},
+  })});
+  const request = {} as ModelRequest;
+  await (await provider.getModel('architect')).getResponse(request);
+  await assert.rejects((await provider.getModel('programmer')).getResponse(request), /budget reached/);
+  assert.equal(requests,1);
+});

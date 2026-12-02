@@ -17,6 +17,7 @@ export interface DevelopmentContext {
   task: string;
   planningOnly: boolean;
   inspection?: boolean;
+  direct?: boolean;
   fixRound: number;
   plan?: Plan;
   history: Array<{ implementation: Implementation; qa: QA }>;

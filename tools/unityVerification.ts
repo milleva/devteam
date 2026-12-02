@@ -27,6 +27,7 @@ const objectState = z.object({
   transform: z.record(z.string(), z.object({ x: z.number(), y: z.number(), z: z.number() })).optional(),
 });
 export interface ObjectProbe {
+  prefabReceiptVerified?: boolean;
   name: string;
   id?: number;
   before: number[] | null;
@@ -51,6 +52,7 @@ export async function observe(client: UnityClient, probe: ObjectProbe) {
   if (!result.success || state.instanceID !== id || state.name !== probe.name) throw new Error('Object identity mismatch');
   probe.id = id;
   const mismatches: string[] = [];
+  if (probe.prefabReceiptVerified === false) mismatches.push('Prefab instantiation receipt or target scene unverified');
   const normalized = (value: unknown) => {
     if (typeof value !== 'string') return value;
     try { return JSON.parse(value) as unknown; } catch { return value; }

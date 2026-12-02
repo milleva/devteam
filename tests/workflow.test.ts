@@ -111,3 +111,13 @@ test('a later round without writes reviews cumulative live changes before stoppi
   assert.equal(seen[1]?.editorState?.scene.isDirty, true);
   assert.deepEqual(result.confirmedChanges, ['create Player']);
 });
+
+test('direct execution invokes only programmer and separates receipt from verified editor changes', async () => {
+  const {executeDirect}=await import('../workflows/direct.js');
+  const t=team();
+  const receipt={tool:'manage_gameobject',target:'Common',outcome:'succeeded' as const,detail:'acknowledged',mutation:true};
+  const report=await executeDirect('Instantiate Common',t.agents,[receipt]);
+  assert.deepEqual(t.calls,{architect:0,programmer:1,reviewer:0});
+  assert.equal(report.status,'needs_attention');
+  assert.equal(t.inputs[0]?.direct,true);
+});

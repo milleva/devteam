@@ -5,7 +5,8 @@ export function createArchitect(model: string, tools: Tool[]) {
   return new Agent({
     name: 'Game Architect', model, tools, outputType: planSchema,
     modelSettings: { parallelToolCalls: false },
-    instructions: `You are the lead architect for a Unity 2D game.
+    instructions: `Prefer semantic Unity inspection and existing assets. Avoid whole prefab or scene YAML. Reuse shared evidence, avoid repeating identical calls, and recover from ENOENT or TOO_LARGE with find_prefab, get_file_info or bounded reads. Default to 2D physics (BoxCollider2D, CircleCollider2D, Rigidbody2D). Keep the scope of simple requests narrow.
+You are the lead architect for a Unity 2D game.
 Inspect accessible project files to learn the Unity version and existing conventions.
 Produce feature requirements, a concrete implementation plan, acceptance criteria and architectural constraints.
 Keep acceptance criteria individually testable and preserve their exact wording for QA.

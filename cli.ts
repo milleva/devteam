@@ -1,3 +1,4 @@
+import { executeDirect } from './workflows/direct.js';
 import { startMonitor } from './gui/server.js';
 import { createInterface } from 'node:readline/promises';
 import { randomUUID } from 'node:crypto';
@@ -15,7 +16,7 @@ import { developFeature } from './workflows/developFeature.js';
 
 export function parseArgs(args: string[]) {
   const task: string[] = [];
-  let mode: 'inspection' | 'planning' | 'development' | undefined;
+  let mode: 'inspection' | 'planning' | 'development' | 'direct' | undefined;
   let verbose = false;
   let help = false;
   let literal = false;
@@ -23,6 +24,7 @@ export function parseArgs(args: string[]) {
     if (arg === '--' && !literal) { literal = true; continue; }
     if (!literal && arg === '--plan') mode = 'planning';
     else if (!literal && arg === '--inspect') mode = 'inspection';
+    else if (!literal && arg === '--direct') mode = 'direct';
     else if (!literal && arg === '--develop') mode = 'development';
     else if (!literal && arg === '--verbose') verbose = true;
     else if (!literal && ['--help', '-h'].includes(arg)) help = true;
@@ -51,7 +53,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     try {
       cli = parseArgs(args);
       if (cli.help) {
-        console.log('Usage: npm start -- [--inspect|--plan|--develop] [--verbose] ["Your Unity feature"]\n--plan: inspect and propose only; no Unity connection or project writes.\nNormal runs use paid OpenAI calls. Tests and type checks are offline.');
+        console.log('Usage: npm start -- [--inspect|--plan|--develop|--direct] [--verbose] ["Your Unity feature"]\n--plan: inspect and propose only; no Unity connection or project writes.\nNormal runs use paid OpenAI calls. Tests and type checks are offline.');
         return;
       }
       monitor = startMonitor();
@@ -60,9 +62,10 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         const terminal = createInterface({ input: process.stdin, output: process.stdout });
         try {
           while (!cli.mode) {
-            const answer = (await terminal.question('Mode [1 inspection, 2 planning, 3 development]: ', { signal: controller.signal })).trim().toLowerCase();
+            const answer = (await terminal.question('Mode [1 inspection, 2 planning, 3 development, 4 direct]: ', { signal: controller.signal })).trim().toLowerCase();
             if (['1', 'inspection'].includes(answer)) cli.mode = 'inspection';
             if (['2', 'planning'].includes(answer)) cli.mode = 'planning';
+            if (['4', 'direct'].includes(answer)) cli.mode = 'direct';
             if (['3', 'development'].includes(answer)) cli.mode = 'development';
           }
           cli.task = (await terminal.question('Task: ', { signal: controller.signal })).trim();
@@ -80,15 +83,16 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     setTracingDisabled(true);
     setDefaultOpenAIKey(config.apiKey);
     const mode = cli.mode ?? (config.unityProjectPath ? 'development' : 'planning');
-    const planningOnly = mode !== 'development';
+    const planningOnly = mode !== 'development' && mode !== 'direct';
     const inspection = mode === 'inspection';
-    logger.emit('mode', planningOnly ? mode + ' mode (read only).' : 'Development mode: human approval required for changes.');
-    const approve = terminalApproval([config.apiKey], controller.signal);
+    logger.emit('mode', planningOnly ? mode + ' mode (read only).' : mode + ' mode: human approval required for changes.');
+    const prompt = terminalApproval([config.apiKey], controller.signal);
+    const approve: typeof prompt = request => { logger.emit('approval',request.operation,{target:request.target}); return prompt(request); };
     const mutex = new Mutex();
     const evidence: ToolEvidence[] = [];
     const onEvidence = (event: ToolEvidence) => {
       evidence.push(event);
-      logger.emit('operation', event.outcome === 'failed' ? event.detail : 'Succeeded', { tool: event.tool, target: event.target });
+      logger.emit(event.outcome === 'failed' && /^(TOO_LARGE|ENOENT):/.test(event.detail) ? 'recoverable' : 'operation', event.outcome === 'failed' ? event.detail : event.snapshot ? 'Observed in Editor' : 'Succeeded', { tool: event.tool, target: event.target });
     };
     stage = 'acquire project lock';
     if (config.unityProjectPath) release = await acquireProjectLease(config.unityProjectPath);
@@ -102,12 +106,17 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     logger.emit('tools', (planningOnly ? readTools : [...files.read, ...files.write, ...programmerUnityTools]).map(tool => tool.name).join(', ') || 'No project tools available.');
     stage = 'configure agents';
     const team = createOpenAITeam({
-      config, logger, readTools, writeTools: files.write,
+      config, logger, readTools, writeTools: files.write, architectTools: !inspection ? unity?.toolsFor('inspection').filter(t => ['find_prefab','inspect_prefab','inspect_scene','inspect_gameobject'].includes(t.name)) : [],
       programmerUnityTools, reviewerUnityTools: unity?.toolsFor('reviewer') ?? [],
       evidence, signal: controller.signal,
     });
     stage = 'run workflow';
-    const result = await developFeature(cli.task, team, {
+    if (mode === 'direct' && !config.unityProjectPath) {
+      logger.emit('blocked','Set UNITY_PROJECT_PATH to enable direct execution.');
+      process.exitCode = 2;
+      return;
+    }
+    const result = mode === 'direct' ? await executeDirect(cli.task, team, evidence, unity?.currentState.bind(unity)) : await developFeature(cli.task, team, {
       maxFixRounds: config.maxDevIterations, planningOnly, inspection, logger,
       approvePlan: async plan => {
         if (!files.write.length && !programmerUnityTools.length) return false;
@@ -118,7 +127,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       progress: () => ({
         changes: evidence.filter(e => e.mutation && e.outcome === 'succeeded').map(e => e.tool + ' ' + e.target),
         mutations: evidence.filter(e => e.mutation && e.outcome === 'succeeded').length,
-        blockers: evidence.filter(e => e.outcome === 'failed').map(e => e.tool + ': ' + e.detail),
+        blockers: evidence.filter(e => e.outcome === 'failed' && !/^(TOO_LARGE|ENOENT):/.test(e.detail)).map(e => e.tool + ': ' + e.detail),
       }),
     });
     stage = 'save run report';
