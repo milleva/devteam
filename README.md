@@ -160,3 +160,7 @@ Current limitations:
 - MCP supports Streamable HTTP only. Legacy SSE, stdio, authenticated remote servers and automatic installation are not included. Pending Unity test jobs are not cancelled by closing the MCP connection; verify the Editor before restarting after interruption.
 
 Next milestones: a live integration smoke test in a disposable Unity project; richer inspectable diffs and atomic file replacement; exact test-evidence validation and compilation status tools; explicit multi-instance routing; resumable approved work and persistent project memory; provider adapters and cost budgets; more reviewed Unity tools.
+
+## Local agent monitor
+
+During `npm start`, open http://127.0.0.1:4317 in a browser. The React view shows each agent as Running or Idle and refreshes twice a second. Tasks and approvals stay in the CLI. The monitor closes when the CLI exits. If another process occupies port 4317 the CLI prints a notice and continues.

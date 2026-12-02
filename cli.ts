@@ -1,3 +1,4 @@
+import { startMonitor } from './gui/server.js';
 import { createInterface } from 'node:readline/promises';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile, lstat } from 'node:fs/promises';
@@ -36,6 +37,7 @@ export function parseArgs(args: string[]) {
 export async function main(args = process.argv.slice(2)): Promise<void> {
   let stage = 'startup';
   let logger = new Logger();
+  let monitor: ReturnType<typeof startMonitor> | undefined;
   let unity: UnityConnection | undefined;
   let release: (() => Promise<void>) | undefined;
   const controller = new AbortController();
@@ -52,6 +54,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         console.log('Usage: npm start -- [--inspect|--plan|--develop] [--verbose] ["Your Unity feature"]\n--plan: inspect and propose only; no Unity connection or project writes.\nNormal runs use paid OpenAI calls. Tests and type checks are offline.');
         return;
       }
+      monitor = startMonitor();
       if (!cli.task) {
         if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Provide a task argument or run npm start in an interactive terminal.');
         const terminal = createInterface({ input: process.stdin, output: process.stdout });
@@ -73,7 +76,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    logger = new Logger(undefined, [config.apiKey]);
+    logger = new Logger(undefined, [config.apiKey], monitor.observe);
     setTracingDisabled(true);
     setDefaultOpenAIKey(config.apiKey);
     const mode = cli.mode ?? (config.unityProjectPath ? 'development' : 'planning');
@@ -134,6 +137,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     logger.error(error, stage);
     process.exitCode = controller.signal.aborted ? 130 : 1;
   } finally {
+    monitor?.close();
     try { await unity?.close(); } finally {
       try { await release?.(); } catch { logger.emit('error', 'Project lock cleanup failed; manual recovery may be needed.'); process.exitCode = 1; }
       process.removeListener('SIGINT', cancel);

@@ -46,6 +46,7 @@ export class Logger {
       console.error(`${event.timestamp} [${event.type}] ${event.message}${details}`);
     },
     private readonly secrets: readonly string[] = [],
+    private readonly observe?: EventSink,
   ) {}
 
   emit(type: string, message: string, data?: ActivityEvent['data']): void {
@@ -53,7 +54,9 @@ export class Logger {
     const safeData = data && Object.fromEntries(Object.entries(data).map(([key, value]) => [
       key, typeof value === 'string' ? redact(value, this.secrets) : value,
     ]));
-    this.sink({ timestamp: new Date().toISOString(), type, message: redact(message, this.secrets), data: safeData });
+    const event = { timestamp: new Date().toISOString(), type, message: redact(message, this.secrets), data: safeData };
+    this.sink(event);
+    this.observe?.(event);
   }
 
   error(error: unknown, stage?: string): void {
