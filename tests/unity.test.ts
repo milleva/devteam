@@ -122,3 +122,58 @@ test('unknown and cross-instance tools fail closed regardless of annotations', (
   assert.equal(unityToolAllowed('read_console', { action: 'get', unity_instance: 'other' }, 'programmer'), false);
   assert.equal(unityToolAllowed('manage_scene', { action: 'validate', auto_repair: true }, 'reviewer'), false);
 });
+
+test('approved creation is verified by instance and components; later QA reads fresh state', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  const original = f.client.readResource;
+  let created = false;
+  let types = ['Transform'];
+  f.client.readResource = async uri => uri.endsWith('/-12') ? { contents: [{ uri, type: 'text', text: JSON.stringify({ success: true, data: { instanceID: -12, name: 'DevteamTest', componentTypes: types, tag: 'Player' } }) }] } : original(uri);
+  f.client.callToolResult = async name => {
+    if (name === 'manage_gameobject') { created = true; return { content: [], structuredContent: { success: true, data: { instanceID: -12 } } }; }
+    if (name === 'manage_scene') return { content: text({ success: true, data: { path: 'Assets/Test.unity', isDirty: true } }) };
+    return { content: text({ success: true, data: { instances: created ? [-12] : [] } }) };
+  };
+  const events: import('../tools/filesystem.js').ToolEvidence[] = [];
+  const unity = await UnityConnection.connect({ ...f.options, onEvidence: e => events.push(e) }); assert.ok(unity); t.after(() => unity.close());
+  await unity.call('manage_gameobject', { action: 'invalid' }, 'programmer');
+  const response = JSON.parse(await unity.call('manage_gameobject', { action: 'create', name: 'DevteamTest' }, 'programmer'));
+  assert.equal(response.snapshot.observed.transformOnly, true);
+  assert.equal(events.at(-1)?.mutation, true);
+  assert.equal(events.at(-1)?.approved, true);
+  types = ['Transform', 'BoxCollider'];
+  const current = await unity.currentState();
+  assert.equal(current.objects[0]?.observed?.transformOnly, false);
+  assert.equal(current.scene.isDirty, true);
+});
+
+test('a same-name object present before dispatch cannot confirm a failed creation', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  f.client.callToolResult = async name => name === 'find_gameobjects'
+    ? { content: text({ success: true, data: { instances: [42] } }) }
+    : { content: [], structuredContent: { success: false, error: 'failed' } };
+  const unity = await UnityConnection.connect(f.options); assert.ok(unity); t.after(() => unity.close());
+  const r = JSON.parse(await unity.call('manage_gameobject', { action: 'create', name: 'DevteamTest' }, 'programmer'));
+  assert.equal(r.snapshot.verified, false);
+  assert.equal(r.acknowledged, false);
+});
+
+test('live primitive components and property mismatch remain visible despite success acknowledgement', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  const old = f.client.readResource;
+  f.client.readResource = async uri => uri.endsWith('/-179438') ? { contents: [{ uri, text: JSON.stringify({ success: true, error: null, data: {
+    instanceID: -179438, name: 'DevteamTest', tag: 'Untagged', componentTypes: ['Transform','MeshFilter','BoxCollider','MeshRenderer'],
+  } }) }] } : old(uri);
+  const definitions = await f.client.listTools();
+  f.client.listTools = async () => definitions.map(d => ({ ...d, inputSchema: { ...d.inputSchema, properties: { ...d.inputSchema.properties, tag: { type: 'string' } } } }));
+  let created = false;
+  f.client.callToolResult = async name => {
+    if (name === 'manage_gameobject') { created = true; return { content: text({ success: true, error: null, data: { instanceID: -179438 } }) }; }
+    return { content: text({ success: true, data: { instanceIDs: created ? [-179438] : [] } }) };
+  };
+  const unity = await UnityConnection.connect(f.options); assert.ok(unity); t.after(() => unity.close());
+  const { snapshot } = JSON.parse(await unity.call('manage_gameobject', { action: 'create', name: 'DevteamTest', tag: 'Player' }, 'programmer'));
+  assert.equal(snapshot.observed.transformOnly, false);
+  assert.deepEqual(snapshot.observed.mismatches, ['tag']);
+  assert.equal(snapshot.verified, false);
+});

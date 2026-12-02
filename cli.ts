@@ -111,7 +111,9 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         return approve({ operation: 'Approve implementation plan', target: plan.summary, details: 'Individual changes will each require approval.' });
       },
       unavailable: !planningOnly && !files.write.length && !programmerUnityTools.length ? 'Set UNITY_PROJECT_PATH to enable development tools.' : undefined,
+      inspectEditor: unity?.currentState.bind(unity),
       progress: () => ({
+        changes: evidence.filter(e => e.mutation && e.outcome === 'succeeded').map(e => e.tool + ' ' + e.target),
         mutations: evidence.filter(e => e.mutation && e.outcome === 'succeeded').length,
         blockers: evidence.filter(e => e.outcome === 'failed').map(e => e.tool + ': ' + e.detail),
       }),

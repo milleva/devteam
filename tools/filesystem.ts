@@ -26,6 +26,8 @@ export interface ToolEvidence {
   outcome: 'succeeded' | 'failed';
   detail: string;
   mutation?: boolean;
+  approved?: boolean;
+  snapshot?: unknown;
 }
 
 export class ProjectFilesystem {

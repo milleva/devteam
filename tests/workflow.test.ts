@@ -97,3 +97,17 @@ test('identical unresolved QA findings stop after one attempted fix', async () =
   assert.equal(result.fixRound, 1);
   assert.equal(t.calls.reviewer, 2);
 });
+
+test('a later round without writes reviews cumulative live changes before stopping', async () => {
+  const t = team([qa, passing]);
+  const seen: DevelopmentContext[] = [];
+  const review = t.agents.reviewer;
+  t.agents.reviewer = async ctx => { seen.push(ctx); return review(ctx); };
+  const result = await developFeature('Jump', t.agents, { planningOnly: false, maxFixRounds: 2, logger,
+    approvePlan: async () => true, progress: () => ({ mutations: Number(t.calls.programmer > 0), blockers: [], changes: ['create Player'] }),
+    inspectEditor: async () => ({ objects: [{ target: 'Player', verified: true, observed: { state: { name: 'Player', componentTypes: ['Transform'] }, mismatches: [] } }], scene: { isDirty: true } }) });
+  assert.equal(result.status, 'qa_approved');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1]?.editorState?.scene.isDirty, true);
+  assert.deepEqual(result.confirmedChanges, ['create Player']);
+});

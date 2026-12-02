@@ -1,3 +1,4 @@
+import { decode, findIds, observe, payloads, type ObjectProbe } from './unityVerification.js';
 import { MCPServerStreamableHttp, mcpToFunctionTool, type MCPServer, type Tool } from '@openai/agents';
 import { realpath } from 'node:fs/promises';
 import type { Approve } from '../utils/approval.js';
@@ -30,17 +31,38 @@ function isEffectful(name: string, args: Record<string, unknown>): boolean {
   return name === 'run_tests' || name === 'manage_gameobject' || (name === 'manage_scene' && !sceneReads.has(String(args.action)));
 }
 
-function parseContents(contents: unknown): unknown[] {
-  if (!Array.isArray(contents)) return [];
-  return contents.flatMap(item => {
-    if (item && typeof item === 'object' && typeof item.text === 'string') {
-      try { return [JSON.parse(item.text) as unknown]; } catch { return []; }
-    }
-    return [];
-  });
-}
-
 export class UnityConnection {
+  private probes: ObjectProbe[] = [];
+
+  private async snapshot(probe: ObjectProbe) {
+    try {
+      await this.verifyProject();
+      const observed = await observe(this.client, probe);
+      return { target: probe.name, observed, persistence: 'Editor state; saving not established', verified: observed.mismatches.length === 0 };
+    } catch {
+      return { target: probe.name, verified: false, persistence: 'unknown', reason: 'Object identity or live state could not be verified' };
+    }
+  }
+
+  async currentState() {
+    return this.mutex.run(async () => {
+      const objects = [];
+      for (const probe of this.probes) objects.push(await this.snapshot(probe));
+      let scene: { path?: string; isDirty?: boolean } = {};
+      if (this.probes.length) {
+        try {
+          await this.verifyProject();
+          const response = decode(await this.client.callToolResult('manage_scene', { action: 'get_active' }));
+          const data = response.data;
+          if (response.acknowledged && data && typeof data === 'object') {
+            if ('path' in data && typeof data.path === 'string') scene.path = data.path;
+            if ('isDirty' in data && typeof data.isDirty === 'boolean') scene.isDirty = data.isDirty;
+          }
+        } catch { /* Missing dirty state is unknown, never evidence of a save. */ }
+      }
+      return { objects, scene };
+    });
+  }
   private testing = false;
   private testJob?: string;
   private closed = false;
@@ -89,7 +111,7 @@ export class UnityConnection {
 
   private async verifyProject(): Promise<void> {
     const resource = await this.client.readResource('mcpforunity://project/info');
-    const info = parseContents(resource.contents).find((value): value is { data: { projectRoot: string } } =>
+    const info = payloads(resource.contents).find((value): value is { data: { projectRoot: string } } =>
       !!value && typeof value === 'object' && 'data' in value &&
       !!value.data && typeof value.data === 'object' && 'projectRoot' in value.data && typeof value.data.projectRoot === 'string');
     if (!info || await realpath(info.data.projectRoot) !== this.filesystem.root) {
@@ -147,11 +169,25 @@ export class UnityConnection {
           this.testing = true;
           this.filesystem.setMutationBlock('Unity tests may still be running. Poll the current test job before writing.');
         }
+        let probe: ObjectProbe | undefined;
+        if (name === 'manage_gameobject' && args.action === 'create' && typeof args.name === 'string') {
+          const before = await findIds(this.client, args.name).catch(() => null);
+          probe = { name: args.name, before, args };
+          this.probes.push(probe);
+          await this.verifyProject();
+        }
         const fullResult = await this.client.callToolResult(name, args, undefined, { signal: this.signal });
         const output = fullResult.content;
-        const parsed = parseContents(output);
-        const failed = fullResult.isError === true || parsed.some(value => !!value && typeof value === 'object' && (
-          ('success' in value && value.success === false) || ('error' in value && !!value.error)));
+        const { failed, acknowledged, values: parsed, data } = decode(fullResult);
+        if (probe) {
+          if (acknowledged && data && typeof data === 'object' && 'instanceID' in data && typeof data.instanceID === 'number') probe.id = data.instanceID;
+          const snapshot = await this.snapshot(probe);
+          const confirmed = !!snapshot.observed;
+          if (failed && !confirmed) this.probes = this.probes.filter(item => item !== probe);
+          this.onEvidence({ tool: 'unity:' + name, target, approved: true, mutation: confirmed,
+            outcome: confirmed ? 'succeeded' : 'failed', detail: confirmed ? 'Creation verified in Editor.' : 'Creation not verified; inspect before retrying.', snapshot });
+          return JSON.stringify({ approved: true, acknowledged, snapshot });
+        }
         if (name === 'run_tests' && !failed) {
           for (const value of parsed) {
             if (value && typeof value === 'object' && 'data' in value && value.data && typeof value.data === 'object' && 'job_id' in value.data && typeof value.data.job_id === 'string') this.testJob = value.data.job_id;
@@ -166,8 +202,8 @@ export class UnityConnection {
           this.testJob = undefined;
           this.filesystem.setMutationBlock();
         }
-        const text = JSON.stringify(output);
-        this.onEvidence({ tool: `unity:${name}`, target, mutation: effectful && name !== 'run_tests', outcome: failed ? 'failed' : 'succeeded', detail: failed ? 'Unity server reported an operation failure.' : text.slice(0, 12000) });
+        const text = JSON.stringify(fullResult.structuredContent ?? output);
+        this.onEvidence({ tool: `unity:${name}`, target, approved: effectful || undefined, mutation: effectful && acknowledged && name !== 'run_tests', outcome: (failed || (effectful && !acknowledged)) ? 'failed' : 'succeeded', detail: failed ? 'Unity server reported an operation failure.' : text.slice(0, 12000) });
         return text.length > 24000 ? JSON.stringify({ truncated: true, note: 'Result incomplete; do not infer test success from a partial response.', preview: text.slice(0, 24000) }) : text;
       } catch (error) {
         return fail(error instanceof UnityPolicyError || error instanceof FilePolicyError

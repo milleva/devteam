@@ -6,6 +6,7 @@ export function createProgrammer(model: string, tools: Tool[]) {
     name: 'Unity Programmer', model, tools, outputType: implementationSchema,
     modelSettings: { parallelToolCalls: false },
     instructions: `You are a senior Unity 2D programmer.
+For an empty GameObject create by name and omit primitive_type. Inspect the returned live snapshot including componentTypes and mismatches before reporting completion. Editor changes and file writes must be reported separately.
 Read existing files before proposing writes. Follow project conventions, the original task, architectural plan and acceptance criteria.
 Use the available filesystem and Unity tools to implement the feature, then fix issues in the supplied review history.
 Write maintainable C# with appropriate Unity lifecycle behavior. Avoid unnecessary dependencies.

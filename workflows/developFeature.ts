@@ -7,7 +7,13 @@ export interface DevelopmentTeam {
   programmer(context: DevelopmentContext): Promise<unknown>;
   reviewer(context: DevelopmentContext): Promise<unknown>;
 }
+export interface EditorObservations {
+  objects: { target: string; verified: boolean; observed?: { state: { name: string; componentTypes: string[] }; mismatches: string[] } }[];
+  scene: { path?: string; isDirty?: boolean };
+}
 export interface DevelopmentContext {
+  editorState?: EditorObservations;
+  confirmedChanges?: string[];
   task: string;
   planningOnly: boolean;
   inspection?: boolean;
@@ -34,7 +40,7 @@ export function qaPasses(qa: QA, plan: Plan): boolean {
 export async function developFeature(
   task: string,
   team: DevelopmentTeam,
-  options: { maxFixRounds: number; planningOnly: boolean; logger?: Logger; inspection?: boolean; unavailable?: string; approvePlan?: (plan: Plan) => Promise<boolean>; progress?: () => { mutations: number; blockers: string[] } },
+  options: { maxFixRounds: number; planningOnly: boolean; logger?: Logger; inspection?: boolean; unavailable?: string; approvePlan?: (plan: Plan) => Promise<boolean>; inspectEditor?: () => Promise<EditorObservations>; progress?: () => { mutations: number; blockers: string[]; changes?: string[] } },
 ): Promise<DevelopmentResult> {
   if (!Number.isInteger(options.maxFixRounds) || options.maxFixRounds < 0 || options.maxFixRounds > 20) {
     throw new Error('maxFixRounds must be an integer between 0 and 20.');
@@ -61,19 +67,36 @@ export async function developFeature(
       throw new Error('Planning-only output incorrectly claims completed changes.');
     }
     const report = context.implementation;
-    logger.emit('implementation', [report.summary, ...report.completedChanges.map(v => 'Completed: ' + v), ...report.modifiedFiles.map(v => 'File: ' + v), ...report.tests.map(t => t.name + ': ' + t.status), ...report.limitations].join('\n'));
     const after = options.progress?.();
-    if (!options.planningOnly && (before && after ? after.mutations === before.mutations : !report.completedChanges.length && !report.modifiedFiles.length)) {
+    context.editorState = await options.inspectEditor?.();
+    context.confirmedChanges = after?.changes;
+    const observed = context.editorState?.objects.filter(o => o.observed) ?? [];
+    for (const object of observed) {
+      const description = 'Observed in Editor: ' + object.target + ' (' + object.observed!.state.componentTypes.join(', ') + ')';
+      if (!report.completedChanges.includes(description)) report.completedChanges.push(description);
+    }
+    logger.emit('implementation', [report.summary, ...report.completedChanges, ...report.modifiedFiles.map(v => 'File: ' + v), ...report.tests.map(t => t.name + ': ' + t.status), ...report.limitations].join('\n'));
+    const noNewMutation = before && after ? after.mutations === before.mutations : !report.completedChanges.length && !report.modifiedFiles.length;
+    const cumulativeProgress = !!after?.mutations || observed.length > 0;
+    if (!options.planningOnly && noNewMutation && !cumulativeProgress) {
       const reasons = after?.blockers.slice(before?.blockers.length ?? 0) ?? [];
       return stop([...new Set([...reasons, ...report.limitations]), 'No project change was confirmed. Review the tool availability and failures above, then approve a concrete operation or revise the task.'].join(' '));
     }
     logger.emit('stage', 'Reviewer: checking acceptance criteria.', { fixRound: round });
     qa = qaSchema.parse(await team.reviewer(input()));
+    for (const object of context.editorState?.objects ?? []) {
+      if (!object.verified) {
+        qa.approved = false;
+        qa.issues.push({ severity: 'major', description: 'Live verification incomplete or requested properties differ for ' + object.target,
+          suggestedFix: 'Inspect the current instance and compare its properties before making further changes.' });
+      }
+    }
     logger.emit('qa', 'QA review complete.', { approved: qaPasses(qa, context.plan), issues: qa.issues.length, fixRound: round });
     for (const issue of qa.issues) logger.emit('qa_finding', issue.description, { severity: issue.severity, fixRound: round });
     context.history.push({ implementation: context.implementation, qa });
     logger.emit('review', [qa.summary, ...qa.tests.map(t => t.name + ': ' + t.status), ...qa.acceptanceResults.filter(r => r.status !== 'met').map(r => r.criterion + ': ' + r.status)].join('\n'));
     if (qaPasses(qa, context.plan) || options.planningOnly) break;
+    if (noNewMutation && cumulativeProgress) return stop('Earlier project changes are recorded. This round made no additional confirmed change and QA still has unresolved findings.');
     const findings = JSON.stringify([...qa.issues.map(i => i.description.trim().toLowerCase()), ...qa.acceptanceResults.filter(r => r.status !== 'met').map(r => r.criterion + ':' + r.status)].sort());
     if (previousFindings === findings) return stop('QA reported the same unresolved findings after a fix. Review them before restarting.');
     previousFindings = findings;
