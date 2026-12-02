@@ -19,7 +19,7 @@ export function errorDiagnostic(error: unknown): ActivityEvent['data'] {
     if (typeof item.param === 'string' && /^(model|text\.format(?:\.[a-z_]+)*|tools(?:\[\d+\]|\.\d+)?(?:\.[a-z_]+)*|parallel_tool_calls|temperature|reasoning(?:\.[a-z_]+)*)$/.test(item.param)) data.parameter = item.param;
     current = item.cause;
   }
-  if (data.code === 'RUN_TOKEN_BUDGET') data.hint = 'Configured MAX_RUN_TOKENS reached.';
+  if (data.code === 'RUN_TOKEN_BUDGET') data.hint = 'Configured run or direct-mode token budget reached.';
   else if (data.code === 'model_not_found' || data.status === 404) data.hint = 'Check that the configured API model ID exists and your API project has access.';
   else if (data.status === 401) data.hint = 'Check OPENAI_API_KEY and the API project credentials.';
   else if (data.status === 429) data.hint = 'Check API quota, billing and rate limits.';
@@ -40,6 +40,7 @@ export function redact(text: string, secrets: readonly string[] = []): string {
 
 export class Logger {
   totalTokens = 0;
+  private receivedUsage = false;
 
   constructor(
     private readonly sink: EventSink = event => {
@@ -51,7 +52,8 @@ export class Logger {
   ) {}
 
   emit(type: string, message: string, data?: ActivityEvent['data']): void {
-    if (type === 'agent_end' && typeof data?.totalTokens === 'number') this.totalTokens += data.totalTokens;
+    if (type === 'model_usage') this.receivedUsage = true;
+    if ((type === 'model_usage' || (type === 'agent_end' && !this.receivedUsage)) && typeof data?.totalTokens === 'number') this.totalTokens += data.totalTokens;
     const safeData = data && Object.fromEntries(Object.entries(data).map(([key, value]) => [
       key, typeof value === 'string' ? redact(value, this.secrets) : value,
     ]));

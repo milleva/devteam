@@ -106,7 +106,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     logger.emit('tools', (planningOnly ? readTools : [...files.read, ...files.write, ...programmerUnityTools]).map(tool => tool.name).join(', ') || 'No project tools available.');
     stage = 'configure agents';
     const team = createOpenAITeam({
-      config, logger, readTools, writeTools: files.write, architectTools: !inspection ? unity?.toolsFor('inspection').filter(t => ['find_prefab','inspect_prefab','inspect_scene','inspect_gameobject'].includes(t.name)) : [],
+      config, logger, direct:mode==='direct', readTools, writeTools: files.write, architectTools: !inspection ? unity?.toolsFor('inspection').filter(t => ['find_prefab','inspect_prefab','inspect_scene','inspect_gameobject'].includes(t.name)) : [],
       programmerUnityTools, reviewerUnityTools: unity?.toolsFor('reviewer') ?? [],
       evidence, signal: controller.signal,
     });
@@ -141,7 +141,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     await writeFile(file, json, { flag: 'wx', mode: 0o600 });
     logger.emit('result', [result.status, result.reason, 'Report: ' + file].filter(Boolean).join(' — '), { totalTokens: logger.totalTokens });
     if (cli.verbose) console.log(json);
-    if (result.status === 'needs_attention' || result.status === 'blocked') process.exitCode = 2;
+    if (result.status === 'needs_attention' || result.status === 'partial_implementation' || result.status === 'blocked') process.exitCode = 2;
   } catch (error) {
     logger.error(error, stage);
     process.exitCode = controller.signal.aborted ? 130 : 1;

@@ -17,6 +17,8 @@ const environmentSchema = z.object({
   REVIEWER_MODEL: optionalText,
   UNITY_PROJECT_PATH: optionalText,
   UNITY_MCP_URL: optionalText,
+  MAX_DIRECT_TOKENS: integer(30000, 0, 100000000),
+  MAX_DIRECT_TURNS: integer(10, 1, 200),
   MAX_RUN_TOKENS: integer(0, 0, 100000000),
   MAX_DEV_ITERATIONS: integer(3, 0, 20),
   MAX_PROGRAMMER_TURNS: integer(30, 1, 200),
@@ -30,6 +32,8 @@ export interface AppConfig {
   unityProjectPath?: string;
   unityMcpUrl?: string;
   maxRunTokens: number;
+  maxDirectTokens: number;
+  maxDirectTurns: number;
   maxDevIterations: number;
   maxTurns: { architect: number; programmer: number; reviewer: number };
 }
@@ -68,6 +72,8 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
     models: { architect: models.architect, programmer: models.programmer, reviewer: models.reviewer },
     unityProjectPath: env.UNITY_PROJECT_PATH,
     unityMcpUrl: env.UNITY_MCP_URL,
+    maxDirectTokens: env.MAX_DIRECT_TOKENS,
+    maxDirectTurns: env.MAX_DIRECT_TURNS,
     maxRunTokens: env.MAX_RUN_TOKENS,
     maxDevIterations: env.MAX_DEV_ITERATIONS,
     maxTurns: { architect: env.MAX_ARCHITECT_TURNS, programmer: env.MAX_PROGRAMMER_TURNS, reviewer: env.MAX_REVIEWER_TURNS },

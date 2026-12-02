@@ -70,3 +70,21 @@ test('budget is shared across roles and stops before another model call', async 
   await assert.rejects((await provider.getModel('programmer')).getResponse(request), /budget reached/);
   assert.equal(requests,1);
 });
+
+test('model request attempts, actual tokens and tool bytes reach the monitor without content', async () => {
+  const {budgetedProvider}=await import('../agents/budget.js');
+  const {createAgentStatus}=await import('../gui/status.js');
+  const monitor=createAgentStatus(), agent='Unity Programmer';
+  const logger=new Logger(()=>{},[],monitor.observe);
+  const provider=budgetedProvider(12,{getModel:()=>({
+    async getResponse(){return {usage:new Usage({inputTokens:9,outputTokens:3,totalTokens:12}),output:[]};},
+    async *getStreamedResponse(){throw new Error('unused');},
+  })},usage=>logger.emit('model_usage','',{agent,...usage}),()=>logger.emit('model_request','',{agent}));
+  const model=await provider.getModel('offline');
+  await model.getResponse({} as ModelRequest);
+  await assert.rejects(model.getResponse({} as ModelRequest));
+  logger.emit('tool_end','',{agent,responseBytes:81});
+  logger.emit('agent_end','',{agent,totalTokens:12});
+  assert.equal(logger.totalTokens,12);
+  assert.deepEqual(monitor.snapshot()[1],{name:agent,running:false,requests:1,tokens:12,toolBytes:81});
+});

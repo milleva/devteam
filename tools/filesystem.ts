@@ -175,6 +175,11 @@ export class ProjectFilesystem {
     });
   }
 
+  readAssetMetadata(asset: string) {
+    if (!asset.startsWith("Assets/")) throw new FilePolicyError("PATH_DENIED", "Expected an Assets/ path.");
+    return this.readText(asset + ".meta");
+  }
+
   readFile(file: string) {
     return this.result('read_file', file, async () => ({ path: file, content: await this.readText(file) }));
   }

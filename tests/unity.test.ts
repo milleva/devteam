@@ -218,3 +218,83 @@ test('semantic prefab instantiation resolves actual path, checks scene, requests
   const instance=(await unity.currentState()).objects[0];
   assert.equal(instance?.observed?.state.instanceID,42);assert.equal(instance?.verified,true);assert.equal(instance?.prefabPath,assetPath);
 });
+
+test('typed sprite tools preflight, approve once, preserve structured IDs and verify per target',async t=>{
+  const f = await setup(); t.after(f.cleanup);
+  const guid = 'a'.repeat(32), file = 'Assets/platform.png', fileID = '8595190066419687548';
+  const {writeFile} = await import('node:fs/promises');
+  await writeFile(path.join(f.root,file+'.meta'),`guid: ${guid}
+TextureImporter:
+  textureType: 8
+  spriteMode: 2
+  spriteSheet:
+    sprites:
+    - serializedVersion: 2
+      name: Floor
+      internalID: ${fileID}
+    - serializedVersion: 2
+      name: Wall
+      internalID: 456
+`);
+  const keys=(...names:string[])=>Object.fromEntries(names.map(n=>[n,{}]));
+  f.client.listTools=async()=>[
+    {name:'manage_asset',inputSchema:{type:'object',required:[],additionalProperties:false,properties:keys('action','path','filter_type','page_number','page_size','search_pattern','generate_preview')}},
+    {name:'manage_components',inputSchema:{type:'object',required:[],additionalProperties:false,properties:keys('action','component_type','target','search_method','properties')}},
+  ];
+  const refs = new Map<number,unknown>([[1,null],[2,null],[3,null]]);
+  const project = f.client.readResource.bind(f.client);
+  f.client.readResource=async uri=>{
+    if (uri.includes('project/info')) return project(uri);
+    const id=Number(uri.split('/')[4]);
+    return {contents:text({success:refs.has(id),data:{gameObjectID:id,gameObjectName:'Floor'+id,component:{
+      typeName:'UnityEngine.SpriteRenderer', instanceID:id+100,properties:{sprite:refs.get(id)},
+    }}}).map(v=>({...v,uri}))};
+  };
+  const writes:number[]=[];
+  f.client.callToolResult=async(name,args)=>{
+    const info={path:file,guid,assetType:'UnityEngine.Texture2D'};
+    if(name==='manage_asset') return {content:text({success:true,data:args?.action==='search'?{assets:[info],totalAssets:1}:info})};
+    const id=Number(args?.target);
+    writes.push(id);
+    assert.deepEqual(args?.properties,{m_Sprite:{guid,fileID}});
+    if(id===1) {refs.set(id,{guid,fileID}); throw new Error('receipt lost');}
+    if(id===3) refs.set(id,file); // Same texture, exact slice unknown.
+    return {content:text({success:id===3})};
+  };
+  let allow=false;
+  const prompts:string[]=[];
+  const evidence:import('../tools/filesystem.js').ToolEvidence[]=[];
+  const unity=await UnityConnection.connect({...f.options,onEvidence:e=>evidence.push(e),approve:async req=>{prompts.push(req.details);return allow;}});
+  assert.ok(unity);t.after(()=>unity.close());
+  const tools=unity.toolsFor('programmer');
+  async function invoke(name:string,args:unknown) {
+    const tool=tools.find(t=>t.name===name);
+    assert.ok(tool?.type==='function');
+    const result=await tool.invoke(new RunContext(),JSON.stringify(args));
+    return typeof result==='string'?JSON.parse(result):result;
+  }
+  const reference={path:null,guid,spriteName:'Floor',fileID:null};
+  await invoke('find_sprites',{query:'platform',page:1});
+  assert.equal((await invoke('resolve_asset_reference',{reference})).fileID,fileID);
+  assert.equal((await invoke('list_sub_assets',{path:file,page:1})).sprites.length,2);
+  assert.match((await invoke('assign_sprite',{targets:[1],reference:{...reference,path:'Assets/Floor.prefab'}})).error,/requires a Sprite/);
+  assert.match((await invoke('assign_sprite',{targets:[1,404],reference})).error,/404/);
+  assert.equal(prompts.length,0);
+  assert.match((await invoke('set_component_property',{target:1,property:'SpriteRenderer.sprite',reference})).error,/denied/);
+  assert.deepEqual(writes,[]);
+  allow=true;
+  const results=await invoke('assign_sprite',{targets:[1,2,3],reference});
+  assert.equal(prompts.length,2);
+  assert.match(prompts[1]!,/Floor3/);
+  assert.deepEqual(writes,[1,2,3]);
+  assert.deepEqual(results.map((r:{verified:boolean})=>r.verified),[true,false,false]);
+  assert.deepEqual(results.map((r:{changed:boolean})=>r.changed),[true,false,true]);
+  assert.equal(results[0].acknowledged,false);
+  const {executeDirect}=await import('../workflows/direct.js');
+  const stop=async()=>{throw new Error('budget');};
+  const result=await executeDirect('Assign all',{programmer:stop,reviewer:stop,architect:stop},evidence,()=>unity.currentState());
+  assert.equal(result.status,'partial_implementation');
+  assert.equal(result.confirmedChanges.length,2);
+  assert.ok(!unity.toolsFor('inspection').some(t=>t.name==='assign_sprite'));
+  assert.equal(unityToolAllowed('manage_gameobject',{action:'modify',component_properties:JSON.stringify({SpriteRenderer:{sprite:'Assets/Floor.prefab'}})},'programmer'),false);
+});

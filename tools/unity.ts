@@ -1,3 +1,6 @@
+import { SpriteAssets, SpriteError, type Reference } from './spriteAssets.js';
+import { assignBatch, renderer, matches, type SpriteProbe } from './spriteBatch.js';
+import { spriteTools } from './spriteTools.js';
 import { libraryTools } from './unityLibrary.js';
 import { z } from 'zod';
 import { decode, findIds, observe, payloads, type ObjectProbe } from './unityVerification.js';
@@ -26,6 +29,13 @@ export function unityToolAllowed(name: string, args: Record<string, unknown>, ro
   if (name === 'run_tests') return role !== 'inspection';
   if (inspectNames.has(name)) return true;
   if (name === 'manage_scene') return sceneReads.has(String(args.action)) || (role === 'programmer' && sceneWrites.has(String(args.action)));
+  if (name === 'manage_gameobject' && args.component_properties != null) {
+    // Normalize JSON-encoded payloads before checking serialized and public property names.
+    try {
+      const props = typeof args.component_properties === 'string' ? JSON.parse(args.component_properties) : args.component_properties;
+      if (/"(?:m_)?sprite"\s*:/i.test(JSON.stringify(props)) || typeof props !== 'object') return false;
+    } catch { return false; }
+  }
   if (name === 'manage_gameobject') return role === 'programmer' && objectWrites.has(String(args.action));
   return false;
 }
@@ -37,6 +47,11 @@ function isEffectful(name: string, args: Record<string, unknown>): boolean {
 }
 
 export class UnityConnection {
+  private spriteProbes = new Map<number,SpriteProbe>();
+  private async readRenderer(target:number) {
+    const resource = await this.client.readResource('mcpforunity://scene/gameobject/'+target+'/component/SpriteRenderer');
+    return renderer(payloads(resource.contents)[0],target);
+  }
   private probes: ObjectProbe[] = [];
 
   private async snapshot(probe: ObjectProbe) {
@@ -54,7 +69,16 @@ export class UnityConnection {
       const objects = [];
       for (const probe of this.probes) objects.push(await this.snapshot(probe));
       let scene: { path?: string; isDirty?: boolean } = {};
-      if (this.probes.length) {
+      for (const probe of this.spriteProbes.values()) {
+        let verified = false;
+        try {
+          await this.verifyProject();
+          const current = await this.readRenderer(probe.target);
+          verified = current.componentID === probe.componentID && matches(current.sprite,probe.asset);
+        } catch { /* Missing live identity leaves this property unverified. */ }
+        objects.push({target:'SpriteRenderer.sprite '+probe.target,verified,observed:undefined,prefabPath:undefined,asset:probe.asset});
+      }
+      if (objects.length) {
         try {
           await this.verifyProject();
           const response = decode(await this.client.callToolResult('manage_scene', { action: 'get_active' }));
@@ -243,10 +267,53 @@ export class UnityConnection {
         return result.success ? result.data.data : {error:'Object unavailable. Check instance ID.'};
       }),
     },role);
+    const supports = (name:string,...keys:string[]) => this.discovered.some(d=>d.name===name && keys.every(k=>k in d.inputSchema.properties));
+    if (supports('manage_asset','action','path','filter_type','page_number','page_size','search_pattern','generate_preview')) {
+      const assets = new SpriteAssets(async args=>{
+        await this.verifyProject();
+        await this.filesystem.resolvePath(String(args.path));
+        const result = decode(await this.client.callToolResult('manage_asset',args,undefined,{signal:this.signal}));
+        if (!result.acknowledged) throw new SpriteError('AssetDatabase lookup failed. Check asset path or search scope.');
+        return result.data;
+      },file=>this.filesystem.readAssetMetadata(file));
+      const check = async () => {
+        if (this.closed || this.testing || this.signal?.aborted) throw new SpriteError('Connection closed, cancelled or Unity tests pending.');
+        await this.verifyProject();
+      };
+      semantic.push(...spriteTools({
+        assets, writable:role==='programmer' && supports('manage_components','action','component_type','target','search_method','properties'),
+        read:fn=>this.mutex.run(fn),
+        failure:detail=>this.onEvidence({tool:'sprite_operation',target:'SpriteRenderer.sprite',outcome:'failed',detail}),
+        assign:(ids,ref)=>this.mutex.run(async()=>{
+          const resolve = async () => {
+            let input:Reference;
+            if (typeof ref === 'number') {
+              const {sprite} = await this.readRenderer(ref);
+              if (!sprite) throw new SpriteError('Source renderer has no Sprite.');
+              input = typeof sprite === 'string' ? {path:sprite,guid:null,spriteName:null,fileID:null}
+                : {path:sprite.assetPath ?? sprite.path ?? null,guid:sprite.guid ?? null,spriteName:sprite.name ?? null,fileID:sprite.fileID?.toString() ?? null};
+              const asset = await assets.resolve(input);
+              if (!matches(sprite,asset)) throw new SpriteError('Source slice identity unavailable. Select it explicitly with list_sub_assets.');
+              return asset;
+            }
+            return assets.resolve(ref);
+          };
+          return assignBatch(ids,resolve,{
+            check,read:id=>this.readRenderer(id),approve:this.approve,evidence:this.onEvidence,
+            remember:probe=>this.spriteProbes.set(probe.target,probe),
+            write:async(target,asset)=>decode(await this.client.callToolResult('manage_components',{
+              action:'set_property',target,search_method:'by_id',component_type:'SpriteRenderer',
+              properties:{m_Sprite:asset.single ? {path:asset.path} : asset.fileID ? {guid:asset.guid,fileID:asset.fileID} : {guid:asset.guid,spriteName:asset.spriteName}},
+            },undefined,{signal:this.signal})).acknowledged,
+          });
+        }),
+      }));
+    }
     const raw = this.discovered.filter(tool => inspectNames.has(tool.name) || (role !== 'inspection' && tool.name === 'run_tests') || tool.name === 'manage_scene' || (role === 'programmer' && tool.name === 'manage_gameobject')).map(discovered => {
       // Convert the live server's schema using the SDK; constrain action enums per role.
       const definition = structuredClone(discovered);
       // Unknown arguments must not be forwarded to a future server implementation.
+      definition.description = definition.description?.split('This server provides tools')[0]?.trim().slice(0,600);
       definition.inputSchema.additionalProperties = false;
       const actions = definition.name === 'manage_scene' ? [...sceneReads, ...(role === 'programmer' ? sceneWrites : [])] : definition.name === 'read_console' ? ['get'] : undefined;
       if (actions) definition.inputSchema.properties.action = { type: 'string', enum: actions };

@@ -26,7 +26,7 @@ function Monitor() {
     {connected !== true && <p role="status">{connected === null ? 'Connecting…' : 'Disconnected from the CLI'}</p>}
     <ul>{agents.map(agent => {
       const status = !connected ? 'Unknown' : agent.running ? 'Running' : 'Idle';
-      return <li key={agent.name}><strong>{agent.name}</strong><span className={'status ' + status.toLowerCase()}>{status}</span></li>;
+      return <li key={agent.name}><strong>{agent.name}</strong>{agent.requests != null && <small>{agent.requests} requests · {agent.tokens.toLocaleString()} tokens · {(agent.toolBytes / 1024).toFixed(1)} KiB tool output</small>}<span className={'status ' + status.toLowerCase()}>{status}</span></li>;
     })}</ul></section>;
 }
 createRoot(document.getElementById('root')).render(<Monitor />);

@@ -13,21 +13,26 @@ export function createOpenAITeam(options: {
   config: AppConfig; logger: Logger; readTools: Tool[]; writeTools: Tool[];
   architectTools?: Tool[]; programmerUnityTools: Tool[]; reviewerUnityTools: Tool[];
   evidence: ToolEvidence[]; signal?: AbortSignal;
-  runner?: Runner;
+  runner?: Runner; direct?: boolean;
 }): DevelopmentTeam {
   const { config, logger } = options;
-  const runner = options.runner ?? new Runner({ modelProvider: config.maxRunTokens ? budgetedProvider(config.maxRunTokens) : undefined, tracingDisabled: true, traceIncludeSensitiveData: false, toolExecution: { maxFunctionToolConcurrency: 1 } });
+  let activeAgent = '';
+  const limit = Math.min(config.maxRunTokens || Infinity,options.direct ? config.maxDirectTokens || Infinity : Infinity);
+  const provider = budgetedProvider(limit,undefined,usage=>logger.emit('model_usage','Model response received.',{
+    agent:activeAgent,inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,totalTokens:usage.totalTokens,
+  }),()=>logger.emit('model_request','Model request started.',{agent:activeAgent}));
+  const runner = options.runner ?? new Runner({ modelProvider:provider, tracingDisabled: true, traceIncludeSensitiveData: false, toolExecution: { maxFunctionToolConcurrency: 1 } });
   const started = new Map<string, number>();
   runner.on('agent_tool_start', (_context, agent, tool, details) => {
     started.set('callId' in details.toolCall ? details.toolCall.callId : tool.name, performance.now());
     logger.emit('tool_start', 'Tool started.', { agent: agent.name, tool: tool.name });
   });
-  runner.on('agent_tool_end', (_context, agent, tool, _result, details) => {
+  runner.on('agent_tool_end', (_context, agent, tool, result, details) => {
     const id = 'callId' in details.toolCall ? details.toolCall.callId : tool.name;
     const time = started.get(id);
     started.delete(id);
     logger.emit('tool_end', 'Tool call returned; consult evidence for operation success.', {
-      agent: agent.name, tool: tool.name, durationMs: Math.round(performance.now() - (time ?? performance.now())),
+      agent: agent.name, tool: tool.name, responseBytes:Buffer.byteLength(typeof result==='string'?result:JSON.stringify(result) ?? ''), durationMs: Math.round(performance.now() - (time ?? performance.now())),
     });
   });
   const programmerTools = guardRepeatedReads([...options.readTools, ...options.writeTools, ...options.programmerUnityTools]);
@@ -37,6 +42,7 @@ export function createOpenAITeam(options: {
 
   for (const agent of [architect, programmer, reviewer]) logger.emit('capabilities', agent.tools.map(t => t.name).join(', '), {agent:agent.name});
   async function invoke<T extends AgentOutputType>(agent: Agent<unknown, T>, context: DevelopmentContext, maxTurns: number): Promise<unknown> {
+    activeAgent = agent.name;
     const start = performance.now();
     logger.emit('agent_start', 'Agent started.', { agent: agent.name, maxTurns });
     try {
@@ -55,7 +61,7 @@ export function createOpenAITeam(options: {
   }
   return {
     architect: context => invoke(architect, context, config.maxTurns.architect),
-    programmer: context => { programmerTools.reset(); return invoke(programmer, context, config.maxTurns.programmer); },
+    programmer: context => { programmerTools.reset(); return invoke(programmer, context, context.direct ? Math.min(config.maxDirectTurns,config.maxTurns.programmer) : config.maxTurns.programmer); },
     reviewer: context => invoke(reviewer, context, config.maxTurns.reviewer),
   };
 }
