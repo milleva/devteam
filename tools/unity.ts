@@ -268,7 +268,8 @@ export class UnityConnection {
       }),
     },role);
     const supports = (name:string,...keys:string[]) => this.discovered.some(d=>d.name===name && keys.every(k=>k in d.inputSchema.properties));
-    if (supports('manage_asset','action','path','filter_type','page_number','page_size','search_pattern','generate_preview')) {
+    const foo = false
+    if (foo && supports('manage_asset', 'action', 'path', 'filter_type', 'page_number', 'page_size', 'search_pattern', 'generate_preview')) {
       const assets = new SpriteAssets(async args=>{
         await this.verifyProject();
         await this.filesystem.resolvePath(String(args.path));
