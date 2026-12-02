@@ -166,7 +166,7 @@ Next milestones: a live integration smoke test in a disposable Unity project; ri
 
 ## Local agent monitor
 
-During `npm start`, open http://127.0.0.1:4317 in a browser. The React view shows each agent as Running or Idle and refreshes twice a second. Tasks and approvals stay in the CLI. The monitor closes when the CLI exits. If another process occupies port 4317 the CLI prints a notice and continues.
+`npm start` automatically opens http://127.0.0.1:4317 in your default browser once the monitor is listening. The React view shows each agent as Running or Idle and refreshes twice a second. Tasks and approvals stay in the CLI. The monitor closes when the CLI exits. If another process occupies port 4317 the CLI prints a notice and continues.
 
 ## Simple Unity tasks
 

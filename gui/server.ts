@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { createAgentStatus } from './status.js';
@@ -45,7 +46,16 @@ export function startMonitor(port = 4317) {
   server.on('error', () => console.error('Agent monitor unavailable on port ' + port + '. CLI continues.'));
   server.listen(port, '127.0.0.1', () => {
     const address = server.address();
-    if (address && typeof address !== 'string') console.error('Agent monitor: http://127.0.0.1:' + address.port);
+    if (!address || typeof address === 'string') return;
+    const url = 'http://127.0.0.1:' + address.port;
+    console.error('Agent monitor: ' + url);
+    const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'rundll32.exe' : 'xdg-open';
+    const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];
+    const browser = spawn(opener, args, { stdio: 'ignore', detached: true, windowsHide: true });
+    const fallback = () => console.error('Could not launch the browser. Open ' + url + ' manually.');
+    browser.once('error', fallback);
+    browser.once('exit', code => { if (code !== 0) fallback(); });
+    browser.unref();
   });
   server.unref();
   return { observe: status.observe, close() { server.close(); server.closeAllConnections(); } };
