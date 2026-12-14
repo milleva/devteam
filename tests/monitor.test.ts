@@ -16,3 +16,14 @@ test('monitor projects only agent names and current run state across retries and
     assert.ok(status.snapshot().every(row => !row.running));
   }
 });
+
+test('a new task resets monitor activity and metrics without restarting the monitor', () => {
+  const status = createAgentStatus();
+  const agent = 'Game Architect';
+  status.observe({ timestamp: '', type: 'agent_start', message: '', data: { agent } });
+  status.observe({ timestamp: '', type: 'model_usage', message: '', data: { agent, totalTokens: 123 } });
+  assert.equal(status.snapshot()[0]?.running, true);
+  status.observe({ timestamp: '', type: 'run_start', message: '' });
+  assert.ok(status.snapshot().every(row => !row.running));
+  assert.ok(status.snapshot().every(row => !('tokens' in row)));
+});

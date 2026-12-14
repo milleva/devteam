@@ -9,6 +9,11 @@ export function createAgentStatus() {
   const metrics = new Map<string,{requests:number;tokens:number;toolBytes:number}>();
   return {
     observe(event: ActivityEvent) {
+      if (event.type === 'run_start') {
+        for (const agent of running.keys()) running.set(agent, false);
+        metrics.clear();
+        return;
+      }
       const agent = event.data?.agent;
       if (typeof agent !== 'string' || !running.has(agent)) return;
       if (event.type === 'model_usage' || event.type === 'model_request' || (event.type === 'tool_end' && typeof event.data?.responseBytes === 'number')) {

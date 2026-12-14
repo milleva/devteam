@@ -10,13 +10,14 @@ export interface ApprovalRequest {
 /** Host-only callback; approval can never be supplied by a model argument. */
 export type Approve = (request: ApprovalRequest) => Promise<boolean>;
 
-export function terminalApproval(secrets: readonly string[], signal?: AbortSignal): Approve {
+export function terminalApproval(secrets: readonly string[], signal?: AbortSignal, cancel?: () => void): Approve {
   return async request => {
     if (!stdin.isTTY || !stdout.isTTY || signal?.aborted) {
       console.error('Approval unavailable. Run in an interactive terminal. Operation denied.');
       return false;
     }
     const terminal = createInterface({ input: stdin, output: stdout });
+    if (cancel) terminal.once('SIGINT', cancel);
     try {
       const preview = redact(`${request.operation}: ${request.target}\n${request.details}`, secrets);
       const answer = await terminal.question(`\n${preview}\nApprove this operation? Type yes to allow, or no to deny: `, { signal });

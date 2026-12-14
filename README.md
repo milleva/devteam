@@ -53,11 +53,15 @@ npm run check
 
 Without `UNITY_PROJECT_PATH`, the app automatically uses planning-only mode. With a path and no MCP server, development can still propose and perform approved filesystem changes; Unity compilation, scene inspection and runtime tests remain unavailable. Set `--plan` explicitly whenever you want inspection and proposals only.
 
+Running `npm start` without a task opens a repeating session: choose mode 1–4, enter a task, and return to the mode prompt when the run finishes, is blocked, or fails. Each task gets fresh agents, token budgets, evidence and its own report; its Unity connection and project lock are released before the next prompt. Enter `q` at the mode prompt, press Ctrl+D at an input prompt, or press Ctrl+C to exit. A mode flag without a task sets the first task's mode; subsequent tasks ask for the mode again. Supplying a task as a command-line argument runs once and exits.
+
 Every file create/overwrite, directory creation, Unity mutation and test launch displays a human approval request in the terminal. Type `yes` to approve that one operation. All other answers, EOF/noninteractive execution and cancellation deny it. File prompts show old/new previews and the proposed SHA-256; deny a truncated preview if you need more review. Approval is a host callback, never a tool parameter or something another model can grant. No `--yes` bypass is provided.
 
 Activity events go to stderr with UTC timestamps, stage, agent/tool names, elapsed time, token usage, QA findings and fix-round numbers. The terminal shows the plan, implementation and QA summaries. Each workflow result is saved under a unique ID in the ignored runs/ directory with owner-only file permissions. Pass --verbose for JSON on stdout. Reports contain task and model summaries, so treat them as private project data. Logger sinks can later forward events to a dashboard; inputs, file contents and raw SDK errors are not activity logs. Known API credentials are redacted from terminal output. SDK tracing is disabled.
 
 Exit codes: `0` for a completed plan or QA-approved result, `2` for blocked development, a declined plan or unresolved QA, `1` for configuration/execution failure, `130` for interrupted execution. QA approval always still requires human review. Partial modifications may remain after a failure or cancellation; inspect the project before restarting.
+
+When quitting a repeating session, the exit code reflects the last task (or `0` if no task ran). Ctrl+C exits with `130`.
 
 ## Architecture
 
@@ -169,7 +173,7 @@ Next milestones: a live integration smoke test in a disposable Unity project; ri
 
 ## Local agent monitor
 
-`npm start` automatically opens http://127.0.0.1:4317 in your default browser once the monitor is listening. The React view shows each agent as Running or Idle and refreshes twice a second. Tasks and approvals stay in the CLI. The monitor closes when the CLI exits. If another process occupies port 4317 the CLI prints a notice and continues.
+`npm start` automatically opens http://127.0.0.1:4317 in your default browser once the monitor is listening. The React view shows each agent as Running or Idle and refreshes twice a second. Tasks and approvals stay in the CLI. The monitor stays open between tasks and resets its counters for each run. It closes when the CLI exits. If another process occupies port 4317 the CLI prints a notice and continues.
 
 ## Simple Unity tasks
 
