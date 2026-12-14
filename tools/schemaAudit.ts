@@ -46,6 +46,13 @@ export function schemaIssues(catalog:WireTool[]):string[] {
       const schema = raw as Record<string,unknown>;
       if (tool.strict) for (const key of unsupported) if (key in schema) fail(path,'unsupported '+key);
       if (tool.strict && schema.format && !formats.has(String(schema.format))) fail(path,'unsupported format '+schema.format);
+      // These schemas are used for constrained tool generation. Unity float
+      // extrema belong in host validation rather than in the model's grammar.
+      if (tool.strict) for (const key of ['minimum','maximum','exclusiveMinimum','exclusiveMaximum']) {
+        const bound = schema[key];
+        if (typeof bound === 'number' && (!Number.isFinite(bound) || Math.abs(bound) > Number.MAX_SAFE_INTEGER))
+          fail(path,'extreme numeric bound '+key+'; keep range validation in the host');
+      }
       if (schema.type && ![schema.type].flat().every(type=>types.has(String(type)))) fail(path,'invalid type');
       if (tool.strict && !schema.type && !schema.anyOf && !schema.$ref) fail(path,'missing type');
       if (schema.type==='object' || Array.isArray(schema.type) && schema.type.includes('object')) {

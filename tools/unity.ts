@@ -2,6 +2,8 @@ import { SpriteAssets, SpriteError, type Reference } from './spriteAssets.js';
 import { assignBatch, renderer, matches, type SpriteProbe } from './spriteBatch.js';
 import { spriteTools } from './spriteTools.js';
 import { libraryTools } from './unityLibrary.js';
+import { boxPropertyWriteAllowed, componentSnapshot, componentTools, inspectColliderProbe, updateBoxColliders,
+  ComponentError, type ColliderProbe, type ComponentIO, type ComponentType } from './componentTools.js';
 import { z } from 'zod';
 import { decode, findIds, observe, payloads, type ObjectProbe } from './unityVerification.js';
 import { MCPServerStreamableHttp, mcpToFunctionTool, type MCPServer, type Tool } from '@openai/agents';
@@ -24,7 +26,7 @@ export function unityToolAllowed(name: string, args: Record<string, unknown>, ro
   if (Object.keys(args).some(key => /instance|client_id|project_path/i.test(key) && args[key] != null)) return false;
   if (name === 'manage_asset') return args.action === 'search' && args.filter_type === 'Prefab' && args.generate_preview === false;
   if (name === 'manage_prefabs') return args.action === 'get_info';
-  if (name === 'manage_components') return role === 'programmer' && args.action === 'add' && args.search_method === 'by_id' && Number.isInteger(args.target) && ['BoxCollider2D','CircleCollider2D','Rigidbody2D','SpriteRenderer'].includes(String(args.component_type)) && Object.keys(args).every(k => ['action','search_method','target','component_type'].includes(k));
+  if (name === 'manage_components') return role === 'programmer' && (boxPropertyWriteAllowed(args) || args.action === 'add' && args.search_method === 'by_id' && Number.isInteger(args.target) && ['BoxCollider2D','CircleCollider2D','Rigidbody2D','SpriteRenderer'].includes(String(args.component_type)) && Object.keys(args).every(k => ['action','search_method','target','component_type'].includes(k)));
   if (name === 'read_console') return args.action == null || args.action === 'get';
   if (name === 'run_tests') return role !== 'inspection';
   if (inspectNames.has(name)) return true;
@@ -53,6 +55,40 @@ function isEffectful(name: string, args: Record<string, unknown>): boolean {
 }
 
 export class UnityConnection {
+  private colliderProbes = new Map<number, ColliderProbe>();
+  private async readComponent(target: number, type: ComponentType) {
+    if (this.closed || this.signal?.aborted) throw new ComponentError('Unity connection closed or cancelled.');
+    await this.verifyProject();
+    const resource = await this.client.readResource('mcpforunity://scene/gameobject/' + target + '/component/' + type);
+    return componentSnapshot(payloads(resource.contents)[0], target, type);
+  }
+
+  private componentIO(): ComponentIO {
+    return {
+      check: async () => {
+        if (this.closed || this.signal?.aborted || this.testing) throw new ComponentError('Unity connection closed, cancelled or test job pending.');
+        await this.verifyProject();
+      },
+      read: (target, type) => this.readComponent(target, type),
+      scene: async () => {
+        await this.verifyProject();
+        const result = decode(await this.client.callToolResult('manage_scene', { action: 'get_active' }));
+        const scene = z.object({ path: z.string(), handle: z.number().optional(), name: z.string().optional() }).safeParse(result.data);
+        if (!result.acknowledged || !scene.success || !scene.data.path && scene.data.handle === undefined)
+          throw new ComponentError('Active scene identity unavailable.');
+        return JSON.stringify(scene.data);
+      },
+      write: async (target, properties) => {
+        const args = { action: 'set_property', target, search_method: 'by_id', component_type: 'BoxCollider2D', properties };
+        if (!unityToolAllowed('manage_components', args, 'programmer')) throw new ComponentError('Collider property write denied.');
+        return decode(await this.client.callToolResult('manage_components', args, undefined, { signal: this.signal })).acknowledged;
+      },
+      approve: this.approve,
+      evidence: this.onEvidence,
+      remember: probe => this.colliderProbes.set(probe.target, probe),
+    };
+  }
+
   private spriteProbes = new Map<number,SpriteProbe>();
   private async readRenderer(target:number) {
     const resource = await this.client.readResource('mcpforunity://scene/gameobject/'+target+'/component/SpriteRenderer');
@@ -82,7 +118,13 @@ export class UnityConnection {
           const current = await this.readRenderer(probe.target);
           verified = current.componentID === probe.componentID && matches(current.sprite,probe.asset);
         } catch { /* Missing live identity leaves this property unverified. */ }
-        objects.push({target:'SpriteRenderer.sprite '+probe.target,verified,observed:undefined,prefabPath:undefined,asset:probe.asset});
+        objects.push({target:'SpriteRenderer.sprite '+probe.target,property:'SpriteRenderer.sprite',verified,observed:undefined,prefabPath:undefined,asset:probe.asset});
+      }
+      for (const probe of this.colliderProbes.values()) {
+        let current: { verified: boolean; properties?: unknown } = { verified: false };
+        try { current = await inspectColliderProbe(probe, this.componentIO()); } catch { /* Missing live state remains unverified. */ }
+        objects.push({ target: 'BoxCollider2D ' + probe.target, property: 'BoxCollider2D.geometry', ...current,
+          expected: probe.expected, persistence: 'Editor state; save not established', observed: undefined });
       }
       if (objects.length) {
         try {
@@ -274,6 +316,18 @@ export class UnityConnection {
       }),
     },role);
     const supports = (name:string,...keys:string[]) => this.discovered.some(d=>d.name===name && keys.every(k=>k in d.inputSchema.properties));
+    semantic.push(...componentTools({
+      read: fn => this.mutex.run(fn),
+      inspect: async (target, type) => {
+        const snapshot = await this.readComponent(target, type);
+        this.onEvidence({ tool: 'inspect_component', target: type + ' ' + target, outcome: 'succeeded',
+          detail: 'Live built-in component properties inspected.', snapshot });
+        return snapshot;
+      },
+      writable: role === 'programmer' && supports('manage_components', 'action', 'component_type', 'target', 'search_method', 'properties') && supports('manage_scene', 'action'),
+      update: (input, fit) => this.mutex.run(() => updateBoxColliders(input, fit, this.componentIO())),
+      failure: detail => this.onEvidence({ tool: 'component_operation', target: 'BoxCollider2D', outcome: 'failed', detail }),
+    }));
     if (supports('manage_asset', 'action', 'path', 'filter_type', 'page_number', 'page_size', 'search_pattern', 'generate_preview')) {
       const assets = new SpriteAssets(async args=>{
         await this.verifyProject();

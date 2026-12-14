@@ -9,6 +9,7 @@ test('environment defaults and individual model fallback', () => {
   assert.equal(config.maxDevIterations, 3);
   assert.deepEqual(config.maxTurns, { architect: 15, programmer: 30, reviewer: 20 });
   assert.equal(config.unityProjectPath, undefined);
+  assert.equal(config.maxModelOutputTokens, 8192);
 });
 test('all individual models work without a common model', () => {
   assert.equal(loadConfig({ OPENAI_API_KEY: 'test', ARCHITECT_MODEL: 'a', PROGRAMMER_MODEL: 'p', REVIEWER_MODEL: 'r' }).models.architect, 'a');
@@ -20,6 +21,7 @@ test('invalid environment values fail without exposing input or credentials', ()
     { UNITY_MCP_URL: 'http://localhost/mcp?token=secret' },
     { MAX_DEV_ITERATIONS: '-1' }, { MAX_DEV_ITERATIONS: '21' }, { MAX_DEV_ITERATIONS: '1.5' },
     { MAX_PROGRAMMER_TURNS: 'NaN' }, { MAX_ARCHITECT_TURNS: '0' }, { MAX_REVIEWER_TURNS: '201' },
+    { MAX_MODEL_OUTPUT_TOKENS: '0' }, { MAX_MODEL_OUTPUT_TOKENS: '128001' },
   ]) assert.throws(() => loadConfig({ ...base, ...patch }), error => error instanceof Error && !error.message.includes(base.OPENAI_API_KEY));
 });
 test('zero fix rounds is valid and separate from model turns', () => {

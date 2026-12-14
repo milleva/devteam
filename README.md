@@ -26,6 +26,7 @@ If you do not already have `.env`, copy `.env.example` to `.env`. Keep an existi
 | `MAX_PROGRAMMER_TURNS` | SDK model turn limit per programmer invocation; default 30, allowed 1–200 |
 | `MAX_REVIEWER_TURNS` | SDK model turn limit per reviewer invocation; default 20, allowed 1–200 |
 | `MAX_ARCHITECT_TURNS` | SDK model turn limit per architect invocation; default 15, allowed 1–200 |
+| `MAX_MODEL_OUTPUT_TOKENS` | Explicit output-token allowance per model response; default 8192, allowed 256–128000; must be supported by the configured model |
 
 Blank optional values are treated as unset. URLs must use HTTP(S) without embedded credentials, query strings or fragments. Environment variables already present in the shell take precedence over `.env`. `.env` and local memory artifacts are ignored by Git; `.env.example` is safe to commit.
 
@@ -85,6 +86,8 @@ Inspection (--inspect) stops after the architect reports findings. Development r
 
 Workflow: architect → plan approval → initial programmer → reviewer → up to N programmer/reviewer fix rounds → human review. `MAX_DEV_ITERATIONS=3` permits at most four programmer runs and four QA runs. Each run has its own SDK model-turn budget. Planning runs all three roles once and does not attempt implementation fixes. The original task, plan, current implementation, previous reports and bounded host tool evidence are supplied between invocations. Provider inputs are detached copies so an adapter cannot mutate the workflow's requirements.
 
+Each agent receives its remaining turn count. Its final configured turn exposes no tools and is reserved for the structured report, so extended inspection can end with an honest partial result instead of losing the report to `MaxTurnsExceededError`. This does not add extra model requests beyond the configured turn limit. Agents should batch related inspection rather than spending one model turn per object and component.
+
 `approved: true` alone cannot stop the loop: every original criterion must have exactly one `met` result, no issues may remain, and no reported test may have failed. Missing/unverified criteria exhaust the configured limit and require attention. Output schemas are validated again by the workflow. Models are instructed to distinguish unavailable/not-run tests from actual success; structured output does not independently prove their factual claims.
 
 The original `asTool()` calls were supported SDK usage, but their nested turn limits did not enforce development fix rounds. They have been replaced with explicit sequential calls. There are no recursive agent calls or agent-controlled workflow transitions.
@@ -136,7 +139,7 @@ Discovered tools are filtered by a reviewed policy rather than trusting MCP `rea
 | `run_tests` | Approved launch | Approved launch |
 | `get_test_job` | Poll results | Poll results |
 | manage_asset / manage_prefabs | Scoped prefab search / metadata | Scoped prefab search / metadata |
-| manage_components | Approved built-in component add | Unavailable |
+| manage_components | Approved built-in component add; typed Sprite assignment and BoxCollider2D geometry wrappers | Unavailable (component resources remain readable) |
 | batch_execute | Unavailable | Unavailable |
 | All other tools | Unavailable | Unavailable |
 
@@ -181,6 +184,23 @@ Discovery prints the eight relevant live MCP schemas and the app's permission cl
 
 The semantic tools resolve assets through Unity search, inspect prefab metadata, inspect the active scene and individual GameObjects, instantiate a prefab, create an empty object, add an approved built-in component, and explicitly save a scene. Ambiguous asset names require an exact project path. Prefab instantiation compares the scene identity across approval and compares object IDs and components before reporting the observed new object. It does not save. Component additions through the new wrapper are limited to BoxCollider2D, CircleCollider2D, Rigidbody2D and SpriteRenderer. Generic batch dispatch remains disabled.
 
+All three roles can use `inspect_component` to read bounded live properties of Transform, SpriteRenderer, BoxCollider2D, CircleCollider2D and Rigidbody2D. Use `inspect_components` with all target IDs and component types for a batch in one model turn; for five platforms, request BoxCollider2D and SpriteRenderer together. The batch reports per-component errors, a 24 KiB result limit and exact unprocessed requests. The architect also receives GameObject search in development mode, so it can resolve target IDs and inspect actual collider geometry before planning. Inspection normalizes the installed serializer's flattened Transform representation and checks target/component identity.
+
+The programmer can use `fit_box_colliders_to_sprites` for up to 20 existing BoxCollider2D components on the same objects as their SpriteRenderers. It derives local size and offset from each renderer's live `localBounds`, accounting for the pivot without multiplying by world scale. Serialized `SpriteRenderer.m_Size` is not used: a Simple-mode sprite can retain an unrelated size value. This fits a rectangle around renderer bounds, including any transparent margins; artwork-specific collision shapes still need inspection. Missing bounds and colliders with `autoTiling` enabled produce a clear blocker instead of guessed geometry.
+
+For specified dimensions, `set_box_collider_2d` accepts an `edits` array of `{target, size: {x,y}, offset: {x,y} | null}`; null preserves the existing offset. Sizes must be positive finite Unity floats. Both tools preflight the whole batch, show old/new values in one approval, and recheck project, scene, transforms, components and fitting inputs after approval. They read back every dispatch, including ambiguous transport failures, and distinguish acknowledgement, observed change and verified geometry. Unprocessed targets and later property mismatches remain visible in host observations and QA. Neither tool saves the scene or changes a source prefab. Scene saving remains a separate explicit request and approval.
+
+The numeric tool schema uses plain JSON numbers. Positivity, finiteness and Unity float-range checks run in the host before approval. Embedding float extrema in the model's constrained tool schema caused a live programmer response to end as `incomplete` with reason `max_output_tokens` before any tool call; the schema audit now flags extreme numeric bounds.
+
+Retry the platform task through the harness, or inspect the live component serializer without a model call or mutation:
+
+```sh
+npm start -- --direct "Fit the existing BoxCollider2D components on Platform_1 through Platform_5 to their sprite bounds in the current scene."
+npm run unity:diagnose -- --colliders
+```
+
+The collider diagnostic inspects up to 20 GameObjects with BoxCollider2D, prints collider properties and available SpriteRenderer bounds, and reports whether additional targets exist. It verifies the configured project before reading components.
+
 Use get_file_info, read_file_range or search_file_content for large authorized text files. Byte-range reads cap at 16 KiB; single-file searches scan 256 KiB per call with continuation offsets. Prefer semantic Unity tools for prefab and scene operations.
 
 Optional MAX_RUN_TOKENS limits a workflow using cumulative provider-reported usage. The default 0 disables the budget. The non-streaming provider checks before each new model call; the last response may exceed the threshold. This does not impose a hard billing ceiling. Actual cost and duration depend on the task and model.
@@ -198,4 +218,6 @@ npm run unity:diagnose -- --sprites cap
 npm run tools:schemas
 ```
 
-The schema audit captures serialized SDK function definitions with an in-memory HTTP transport. Add `-- --inspection` to audit inspection-mode catalogs. Direct mode defaults to 10 turns and 30,000 provider-reported tokens, configurable with MAX_DIRECT_TURNS and MAX_DIRECT_TOKENS. The global and direct budgets both apply. A response can cross the threshold before usage is available. The monitor reports request counts, actual tokens and tool output bytes. Run reports include sanitized provider diagnostics when available.
+The schema audit captures serialized SDK function definitions with an in-memory HTTP transport. Add `-- --inspection` to audit inspection-mode catalogs, or `-- --summary` to print only tool names and findings. Direct mode defaults to 10 turns and 30,000 provider-reported tokens, configurable with MAX_DIRECT_TURNS and MAX_DIRECT_TOKENS. The global and direct budgets both apply. A response can cross the threshold before usage is available. The monitor reports request counts, actual tokens and tool output bytes.
+
+Run reports retain sanitized exception types, agent/turn context and the last tool even for local SDK errors and exhausted turns. Incomplete model responses preserve status, reason, request ID, output allowance and reported usage; their reported tokens count toward the run budget. Raw prompts, response output and request bodies are not retained by diagnostics. Unexpected workflow errors still produce a report with available operation evidence and fresh Editor observations.

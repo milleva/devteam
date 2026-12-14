@@ -130,9 +130,10 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         blockers: evidence.filter(e => e.outcome === 'failed' && !/^(TOO_LARGE|ENOENT):/.test(e.detail)).map(e => e.tool + ': ' + e.detail),
       }),
     });
-    const result = await runWorkflow().catch(error=>{
-      if (!logger.diagnostics.length) throw error;
-      return {status:'needs_attention',reason:logger.diagnostics.at(-1)?.hint ?? 'Agent execution failed.'};
+    const result = await runWorkflow().catch(async error=>{
+      const diagnostic = logger.diagnostics.at(-1) ?? logger.captureError(error, [], { stage });
+      return {status:'needs_attention',reason:diagnostic.hint ?? 'Agent execution failed.',task:cli.task,
+        editorState:await unity?.currentState().catch(()=>undefined)};
     });
     stage = 'save run report';
     const runId = randomUUID();

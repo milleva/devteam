@@ -14,6 +14,8 @@ const unity = await UnityConnection.connect({url:process.env.UNITY_MCP_URL,files
 if (!unity) throw new Error('Unity discovery unavailable.');
 try {
   const result = await inspectCatalogs(teamToolsets(createFilesystemTools(filesystem,true),unity,process.argv.includes('--inspection')));
-  console.log(JSON.stringify(result,null,2));
+  console.log(JSON.stringify(process.argv.includes('--summary') ? {
+    tools:Object.fromEntries(Object.entries(result.catalogs).map(([role,tools])=>[role,tools.map(tool=>tool.name)])),issues:result.issues,
+  } : result,null,2));
   if (result.issues.length) process.exitCode = 1;
 } finally { await unity.close(); }

@@ -8,7 +8,7 @@ export interface DevelopmentTeam {
   reviewer(context: DevelopmentContext): Promise<unknown>;
 }
 export interface EditorObservations {
-  objects: { target: string; verified: boolean; observed?: { state: { name: string; componentTypes: string[] }; mismatches: string[] } }[];
+  objects: { target: string; verified: boolean; property?: string; properties?: unknown; expected?: unknown; observed?: { state: { name: string; componentTypes: string[] }; mismatches: string[] } }[];
   scene: { path?: string; isDirty?: boolean };
 }
 export interface DevelopmentContext {
@@ -78,7 +78,7 @@ export async function developFeature(
     }
     logger.emit('implementation', [report.summary, ...report.completedChanges, ...report.modifiedFiles.map(v => 'File: ' + v), ...report.tests.map(t => t.name + ': ' + t.status), ...report.limitations].join('\n'));
     const noNewMutation = before && after ? after.mutations === before.mutations : !report.completedChanges.length && !report.modifiedFiles.length;
-    const cumulativeProgress = !!after?.mutations || observed.length > 0;
+    const cumulativeProgress = !!after?.mutations || observed.length > 0 || !!context.editorState?.objects.some(o => o.property && o.verified);
     if (!options.planningOnly && noNewMutation && !cumulativeProgress) {
       const reasons = after?.blockers.slice(before?.blockers.length ?? 0) ?? [];
       return stop([...new Set([...reasons, ...report.limitations]), 'No project change was confirmed. Review the tool availability and failures above, then approve a concrete operation or revise the task.'].join(' '));

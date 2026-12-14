@@ -11,9 +11,11 @@ export type EventSink = (event: ActivityEvent) => void;
 export function errorDiagnostic(error: unknown, tools: readonly string[] = [], secrets:readonly string[] = []): NonNullable<ActivityEvent['data']> {
   const data: NonNullable<ActivityEvent['data']> = {};
   const identifier = (v:unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,96}$/.test(v);
+  data.kind = error instanceof Error && identifier(error.name) ? redact(error.name,secrets) : 'UnknownError';
   let current = error;
   for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
     const item = current as Record<string, unknown>;
+    if (identifier(item.name) && item.name !== 'Error') data.causeKind = redact(item.name,secrets);
     const body = item.error && typeof item.error === 'object' ? item.error as Record<string,unknown> : {};
     const code = body.code ?? item.code, type = body.type ?? item.type, param = body.param ?? item.param;
     if (typeof item.status === 'number' && item.status >= 100 && item.status <= 599) data.status = item.status;
@@ -21,6 +23,14 @@ export function errorDiagnostic(error: unknown, tools: readonly string[] = [], s
     if (identifier(type)) data.errorType = redact(type,secrets);
     if (typeof param === 'string' && /^[a-zA-Z_][a-zA-Z0-9_.[\]-]{0,255}$/.test(param)) data.parameter = redact(param,secrets);
     if (identifier(item.request_id)) data.requestId = redact(item.request_id,secrets);
+    if (['incomplete','failed'].includes(String(item.responseStatus))) data.responseStatus = String(item.responseStatus);
+    if (['max_output_tokens','content_filter','unknown'].includes(String(item.incompleteReason))) data.incompleteReason = String(item.incompleteReason);
+    if (identifier(item.responseErrorCode)) data.responseErrorCode = redact(item.responseErrorCode,secrets);
+    for (const key of ['requestMaxOutputTokens','responseMaxOutputTokens','toolCount','outputItems'])
+      if (typeof item[key] === 'number' && Number.isSafeInteger(item[key]) && item[key] >= 0) data[key] = item[key];
+    // Keep only a known SDK terminal status, never a request-bearing message or state object.
+    const terminal = typeof item.message === 'string' ? item.message.match(/^OpenAI Responses request ended with unsuccessful terminal state "(response\.(?:failed|incomplete|error))"\.$/) : null;
+    if (terminal) data.terminalState = terminal[1]!;
     // SDK error messages can include request bodies. Keep the provider's error.message only.
     if (typeof body.message === 'string') {
       const line = body.message.split(/[\r\n]|authorization|proxy-authorization|api[-_ ]?key|credentials?|cookie|headers?|request body|password|bearer |basic |client.secret|access.token/i)[0]!;
@@ -32,7 +42,13 @@ export function errorDiagnostic(error: unknown, tools: readonly string[] = [], s
   const named = String(data.originalMessage ?? '').match(/(?:function|tool) ['"]([\w-]+)['"]/i)?.[1];
   const tool = named && tools.includes(named) ? named : index ? tools[Number(index[1] ?? index[2])] : undefined;
   if (tool) data.tool = tool;
-  if (data.code === 'RUN_TOKEN_BUDGET') data.hint = 'Configured run or direct-mode token budget reached.';
+  if (data.kind === 'MaxTurnsExceededError' || data.causeKind === 'MaxTurnsExceededError') data.hint = 'Agent reached its configured model-turn limit before producing a final report. Prefer batch inspection for multiple targets.';
+  else if (data.kind === 'AbortError' || data.causeKind === 'AbortError') data.hint = 'Agent execution was cancelled.';
+  else if (data.incompleteReason === 'max_output_tokens') data.hint = 'The model response hit its output-token limit before producing usable output.';
+  else if (data.incompleteReason === 'content_filter') data.hint = 'The API returned an incomplete response because of its content filter; no partial tool call was executed.';
+  else if (data.terminalState) data.hint = 'The model response ended in '+data.terminalState+' before producing usable output.';
+  else if (['APIConnectionError','APIConnectionTimeoutError','ModelTimeoutError'].some(kind => data.kind === kind || data.causeKind === kind)) data.hint = 'The API connection failed or timed out before returning a model response. Check connectivity and retry.';
+  else if (data.code === 'RUN_TOKEN_BUDGET') data.hint = 'Configured run or direct-mode token budget reached.';
   else if (['invalid_json_schema','invalid_function_parameters'].includes(String(data.code)) || /invalid schema/i.test(String(data.originalMessage))) data.hint = 'API rejected the schema'+(tool?' for '+tool:'')+'. Inspect the run report.';
   else if (data.code === 'insufficient_quota') data.hint = 'API quota exhausted. Check project billing and usage limits.';
   else if (data.status === 429 || data.code === 'rate_limit_exceeded') data.hint = 'API rate limit reached. Retry after the rate limit resets.';
@@ -42,6 +58,10 @@ export function errorDiagnostic(error: unknown, tools: readonly string[] = [], s
   else if (data.code === 'unsupported_parameter' || data.code === 'unsupported_value') data.hint = 'Configured model rejected '+(data.parameter ?? 'a request parameter')+'.';
   else if (data.status === 400) data.hint = 'The API rejected the request. Inspect the run report.';
   else if (data.code) data.hint = 'Check API connectivity or the reported API error code.';
+  else if (data.kind === 'ModelBehaviorError' || data.causeKind === 'ModelBehaviorError') data.hint = 'The SDK could not use the model output. Inspect the error type and last tool in the run report.';
+  else if (data.kind === 'UserError' || data.causeKind === 'UserError') data.hint = 'The SDK rejected the agent or tool configuration before completion. Inspect the tool schema audit.';
+  else if (data.kind === 'ZodError') data.hint = 'The agent report or tool output failed structured validation.';
+  else data.hint = 'Agent execution failed before a final report. Inspect the diagnostic error type and cause in the run report.';
   return data;
 }
 
@@ -60,8 +80,8 @@ export class Logger {
   modelRequests = 0;
   toolResponseBytes = 0;
   readonly diagnostics: NonNullable<ActivityEvent['data']>[] = [];
-  captureError(error:unknown, tools:readonly string[]) {
-    const detail = errorDiagnostic(error,tools,this.secrets);
+  captureError(error:unknown, tools:readonly string[], context: ActivityEvent['data'] = {}) {
+    const detail = {...errorDiagnostic(error,tools,this.secrets), ...context};
     if (Object.keys(detail).length) this.diagnostics.push(detail);
     const { originalMessage: _message, ...summary } = detail;
     return summary;

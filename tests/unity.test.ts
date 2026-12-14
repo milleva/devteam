@@ -317,14 +317,19 @@ test('SDK wire catalogs include all capability-gated sprite tools and pass Respo
   for(const inspection of [false,true]) {
     const {catalogs,issues}=await inspectCatalogs(teamToolsets(createFilesystemTools(f.filesystem,!inspection),unity,inspection));
     assert.deepEqual(issues,[]);
-    const required=['find_assets','find_sprites','resolve_asset_reference','list_sub_assets','assign_sprite','set_component_property','copy_component_reference','create_empty_gameobject','unity_manage_gameobject'];
+    const required=['find_assets','find_sprites','resolve_asset_reference','list_sub_assets','assign_sprite','set_component_property','copy_component_reference','create_empty_gameobject','unity_manage_gameobject','inspect_component','inspect_components','set_box_collider_2d','fit_box_colliders_to_sprites'];
     for(const name of required) assert.ok(catalogs.programmer.some(t=>t.name===name),name);
     assert.ok(!catalogs.reviewer.some(t=>t.name==='assign_sprite'));
+    assert.ok(catalogs.architect.some(t=>t.name==='inspect_component'));
+    assert.ok(catalogs.reviewer.some(t=>t.name==='inspect_component'));
+    assert.ok(!catalogs.reviewer.some(t=>t.name==='set_box_collider_2d' || t.name==='fit_box_colliders_to_sprites'));
     const first=catalogs.programmer[0]!;
     assert.match(schemaIssues([first,first]).join(' '),/duplicate/);
     const bad={...first,strict:true,parameters:{type:'object',properties:{p:{type:'string',format:'starts_with'}},required:[],additionalProperties:true}};
     const findings=schemaIssues([bad]).join(' ');
     for(const issue of ['format starts_with','must be required','must be closed']) assert.ok(findings.includes(issue));
+    const extreme={...first,strict:true,parameters:{type:'object',properties:{x:{type:'number',maximum:3.402823466e38}},required:['x'],additionalProperties:false}};
+    assert.match(schemaIssues([extreme]).join(' '),/extreme numeric bound/);
   }
 });
 

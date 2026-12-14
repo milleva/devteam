@@ -51,11 +51,43 @@ test('all three roles run with real SDK parsing, tools and logging using an offl
   assert.equal(toolInvocations, 1);
   assert.equal(requests.length, 4);
   assert.ok(requests.every(request => request.tracing === false));
+  assert.ok(requests.every(request => request.modelSettings.maxTokens === 8192));
   assert.equal(events.filter(event => event.type === 'agent_start').length, 3);
   assert.equal(events.filter(event => event.type === 'agent_end').length, 3);
   assert.ok(events.some(event => event.type === 'tool_start'));
   assert.ok(events.some(event => event.type === 'tool_end'));
   assert.ok(events.some(event => event.data?.totalTokens === 30));
+});
+
+test('each stage reserves its last configured turn for a report and resets between rounds', async () => {
+  let current = '', call = 0, invocations = 0;
+  const requests: ModelRequest[] = [];
+  const inspect = tool({ name: 'inspect_fixture', description: 'Read fixture', parameters: z.object({}), execute: async () => { invocations++; return { value: 1 }; } });
+  const model: Model = {
+    async getResponse(request) {
+      const stage = request.systemInstructions?.includes('lead architect') ? 'architect' : 'programmer';
+      if (stage !== current || call === 3) { current = stage; call = 0; }
+      call++; requests.push(request);
+      if (call < 3) {
+        assert.ok(request.tools.some(t => t.name === 'inspect_fixture'));
+        return { usage: new Usage({ totalTokens: 1 }), output: [{ type: 'function_call', name: 'inspect_fixture', callId: stage + requests.length, arguments: '{}' }] };
+      }
+      assert.deepEqual(request.tools, [], 'No mutation or inspection tool is exposed on the final turn');
+      assert.match(request.systemInstructions ?? '', /final allowed model request/);
+      const value = stage === 'architect' ? { summary: 'Plan', requirements: ['Fit'], implementationPlan: ['Batch'], acceptanceCriteria: ['Fits'], constraints: [] }
+        : { summary: 'Partial', completedChanges: [], proposedChanges: ['Pending edit'], modifiedFiles: [], tests: [], limitations: ['Budget reached'] };
+      return { usage: new Usage({ totalTokens: 1 }), output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: JSON.stringify(value) }] }] };
+    },
+    async *getStreamedResponse() { throw new Error('Unused'); },
+  };
+  const runner = new Runner({ tracingDisabled: true, modelProvider: { getModel: () => model } });
+  const team = createOpenAITeam({ config: loadConfig({ OPENAI_API_KEY: 'offline', GPT_MODEL: 'offline', MAX_ARCHITECT_TURNS: '3', MAX_PROGRAMMER_TURNS: '3' }),
+    logger: new Logger(() => {}), readTools: [inspect], writeTools: [], architectTools: [], programmerUnityTools: [], reviewerUnityTools: [], evidence: [], runner });
+  const context = { task: 'Fit', planningOnly: false, fixRound: 0, history: [] };
+  await team.architect(context);
+  await team.programmer({ ...context, direct: true });
+  await team.programmer({ ...context, fixRound: 1 });
+  assert.equal(requests.length, 9); assert.equal(invocations, 6);
 });
 
 test('budget is shared across roles and stops before another model call', async () => {
