@@ -186,7 +186,10 @@ test('semantic prefab instantiation resolves actual path, checks scene, requests
     const props = (keys:string[]) => Object.fromEntries(keys.map(k => [k,{type:'string'}]));
     Object.assign(list.find(d=>d.name==='find_gameobjects')!.inputSchema.properties,props(['search_term','search_method']));
     list.find(d=>d.name==='manage_gameobject')!.inputSchema.properties.prefab_path = {type:'string'};
-    return [...list,{name:'manage_asset', inputSchema:{type:'object',properties:props(['action','path','filter_type','search_pattern','page_size','generate_preview']),required:[],additionalProperties:false}}];
+    return [...list,
+      {name:'manage_asset',inputSchema:{type:'object',properties:props(['action','path','filter_type','search_pattern','page_size','page_number','generate_preview']),required:[],additionalProperties:false}},
+      {name:'manage_components',inputSchema:{type:'object',properties:props(['action','component_type','target','search_method','properties']),required:[],additionalProperties:false}},
+    ];
   };
   const oldResource = f.client.readResource;
   f.client.readResource = async uri => uri.endsWith('/42') ? {contents:[{uri,text:JSON.stringify({success:true,data:{instanceID:42,name:'Common',componentTypes:['Transform']}})}]} : oldResource(uri);
@@ -209,6 +212,7 @@ test('semantic prefab instantiation resolves actual path, checks scene, requests
     return {content:text({success:true,data})};
   };
   const unity=await UnityConnection.connect({...f.options,approve:async request=>{prompts++;assert.match(request.details,/Test.unity/);return approved;}});assert.ok(unity);t.after(()=>unity.close());
+  assert.ok(unity.toolsFor('programmer').some(t=>t.name==='assign_sprite'));
   const op=unity.toolsFor('programmer').find(t=>t.name==='instantiate_prefab');assert.ok(op?.type==='function');
   assert.ok(!unity.toolsFor('reviewer').some(t=>t.name==='instantiate_prefab'));
   const invoke=()=>op.invoke(new RunContext(undefined),JSON.stringify({prefab:'Common'}));
@@ -297,4 +301,47 @@ TextureImporter:
   assert.equal(result.confirmedChanges.length,2);
   assert.ok(!unity.toolsFor('inspection').some(t=>t.name==='assign_sprite'));
   assert.equal(unityToolAllowed('manage_gameobject',{action:'modify',component_properties:JSON.stringify({SpriteRenderer:{sprite:'Assets/Floor.prefab'}})},'programmer'),false);
+});
+
+test('SDK wire catalogs include all capability-gated sprite tools and pass Responses schema checks',async t=>{
+  const {createFilesystemTools}=await import('../tools/filesystem.js');
+  const {teamToolsets}=await import('../agents/toolsets.js');
+  const {inspectCatalogs,schemaIssues}=await import('../tools/schemaAudit.js');
+  const f=await setup();t.after(f.cleanup);
+  const base=await f.client.listTools();
+  const keys=['action','path','name','target','prefab_path','filter_type','page_size','page_number','generate_preview','search_pattern','search_term','search_method','component_type','properties'];
+  f.client.listTools=async()=>[...new Set([...base.map(t=>t.name),'manage_asset','manage_prefabs','manage_components'])].map(name=>({
+    name,inputSchema:{type:'object',properties:Object.fromEntries(keys.map(k=>[k,{type:'string'}])),required:[],additionalProperties:false},
+  }));
+  const unity=await UnityConnection.connect(f.options);assert.ok(unity);t.after(()=>unity.close());
+  for(const inspection of [false,true]) {
+    const {catalogs,issues}=await inspectCatalogs(teamToolsets(createFilesystemTools(f.filesystem,!inspection),unity,inspection));
+    assert.deepEqual(issues,[]);
+    const required=['find_assets','find_sprites','resolve_asset_reference','list_sub_assets','assign_sprite','set_component_property','copy_component_reference','create_empty_gameobject','unity_manage_gameobject'];
+    for(const name of required) assert.ok(catalogs.programmer.some(t=>t.name===name),name);
+    assert.ok(!catalogs.reviewer.some(t=>t.name==='assign_sprite'));
+    const first=catalogs.programmer[0]!;
+    assert.match(schemaIssues([first,first]).join(' '),/duplicate/);
+    const bad={...first,strict:true,parameters:{type:'object',properties:{p:{type:'string',format:'starts_with'}},required:[],additionalProperties:true}};
+    const findings=schemaIssues([bad]).join(' ');
+    for(const issue of ['format starts_with','must be required','must be closed']) assert.ok(findings.includes(issue));
+  }
+});
+
+test('single sprite resolution and component copy verify the actual path and skip matching targets',async()=>{
+  const {SpriteAssets}=await import('../tools/spriteAssets.js');
+  const {assignBatch,matches}=await import('../tools/spriteBatch.js');
+  const file='Assets/single.png',guid='c'.repeat(32);
+  const assets=new SpriteAssets(async()=>({path:file,guid,assetType:'UnityEngine.Texture2D'}),
+    async()=>`guid: ${guid}\nTextureImporter:\n  spriteMode: 1\n  textureType: 8\n`);
+  const asset=await assets.resolve({path:file,guid:null,fileID:null,spriteName:null});
+  const read=(target:number)=>Promise.resolve({target,name:'Platform',componentID:target+100,sprite:state.get(target)??null});
+  const state=new Map<number,string>([[1,file],[3,file]]);
+  let prompts=0;
+  const rows=await assignBatch([2,3],async()=>{
+    assert.ok(matches((await read(1)).sprite,asset));return asset;
+  },{check:async()=>{},read,write:async(id,expected)=>{assert.equal(id,2);state.set(id,expected.path);return true;},
+    approve:async()=>{prompts++;return true;},remember:()=>{},evidence:()=>{}});
+  assert.equal(prompts,1);
+  assert.deepEqual(rows.map(r=>[r.changed,r.verified]),[[true,true],[false,true]]);
 });

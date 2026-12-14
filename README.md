@@ -184,3 +184,18 @@ The semantic tools resolve assets through Unity search, inspect prefab metadata,
 Use get_file_info, read_file_range or search_file_content for large authorized text files. Byte-range reads cap at 16 KiB; single-file searches scan 256 KiB per call with continuation offsets. Prefer semantic Unity tools for prefab and scene operations.
 
 Optional MAX_RUN_TOKENS limits a workflow using cumulative provider-reported usage. The default 0 disables the budget. The non-streaming provider checks before each new model call; the last response may exceed the threshold. This does not impose a hard billing ceiling. Actual cost and duration depend on the task and model.
+
+## Sprite assignments and schema diagnostics
+
+The programmer can search assets with `find_assets` and `find_sprites` (12 results per page), inspect slices with `list_sub_assets`, and validate a path or previously discovered GUID with `resolve_asset_reference`. Use a slice name or decimal-string local file ID for sheets. `assign_sprite` accepts up to 20 distinct GameObject IDs. `set_component_property` and `copy_component_reference` currently support SpriteRenderer.sprite. Each batch validates the targets, displays the proposed changes, requests approval once, and reads back each component. The report keeps pre-write values, dispatch and acknowledgement, readback, observed changes, and final verification. Scene saving requires a separate explicit request and approval.
+
+The installed Unity MCP 10.3.0 provides asset search and metadata, component resources, and structured Sprite assignments through manage_components. Sprite discovery uses bounded local TextureImporter metadata. The component serializer can return only the texture path. This verifies a single-sprite texture. A sliced sheet needs independent slice identity for exact verification. A focused read-only Editor extension could expose the property's current GUID and local ID using AssetDatabase.TryGetGUIDAndLocalFileIdentifier, and enumerate sub-assets using LoadAllAssetsAtPath.
+
+Two diagnostics use the configured Unity connection and make zero OpenAI requests:
+
+```sh
+npm run unity:diagnose -- --sprites cap
+npm run tools:schemas
+```
+
+The schema audit captures serialized SDK function definitions with an in-memory HTTP transport. Add `-- --inspection` to audit inspection-mode catalogs. Direct mode defaults to 10 turns and 30,000 provider-reported tokens, configurable with MAX_DIRECT_TURNS and MAX_DIRECT_TOKENS. The global and direct budgets both apply. A response can cross the threshold before usage is available. The monitor reports request counts, actual tokens and tool output bytes. Run reports include sanitized provider diagnostics when available.

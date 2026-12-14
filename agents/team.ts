@@ -55,7 +55,7 @@ export function createOpenAITeam(options: {
       });
       return result.finalOutput;
     } catch (error) {
-      logger.emit('agent_error', 'Agent did not complete.', { agent: agent.name, durationMs: Math.round(performance.now() - start) });
+      logger.emit('agent_error', 'Agent did not complete.', { ...logger.captureError(error,agent.tools.map(t=>t.name)), agent: agent.name, durationMs: Math.round(performance.now() - start) });
       throw error;
     }
   }

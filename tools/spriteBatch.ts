@@ -53,6 +53,7 @@ export async function assignBatch(ids:number[],resolve:()=>Promise<Sprite>, io:B
   for (const row of before) {
     let acknowledged = false, dispatched = false, changed = false, verified = false;
     let detail = '';
+    let readback: Renderer['sprite'] | undefined;
     try {
       await io.check();
       if (!isDeepStrictEqual(await io.read(row.target),row)) throw new SpriteError('Target changed during approval.');
@@ -63,14 +64,15 @@ export async function assignBatch(ids:number[],resolve:()=>Promise<Sprite>, io:B
       await io.check();
       const after = await io.read(row.target);
       if (after.componentID !== row.componentID) throw new SpriteError('Component identity changed.');
+      readback = after.sprite;
       verified = matches(after.sprite,asset);
       changed = dispatched && !isDeepStrictEqual(row.sprite,after.sprite);
       detail = verified ? (changed ? 'Verified sprite assignment.' : 'Already matched.') : 'Requested slice or asset could not be verified from live component identity.';
     } catch (error) { detail = error instanceof SpriteError ? error.message : 'Project or live component unavailable.'; }
     io.remember({target:row.target,componentID:row.componentID,asset});
-    const snapshot = {target:row.target,componentID:row.componentID,asset,dispatched,acknowledged,changed,verified,persistence:'Editor state; save not established'};
+    const snapshot = {readback,before:row.sprite,target:row.target,componentID:row.componentID,asset,dispatched,acknowledged,changed,verified,persistence:'Editor state; save not established'};
     io.evidence({tool:'assign_sprite',target:String(row.target),approved:dispatched,mutation:changed,outcome:changed || verified ? 'succeeded':'failed',detail,snapshot});
-    results.push({...snapshot,detail});
+    results.push({target:row.target,acknowledged,changed,verified,detail});
   }
   return results;
 }

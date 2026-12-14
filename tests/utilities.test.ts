@@ -55,3 +55,19 @@ test('API errors report safe diagnostic fields without raw messages or requests'
   assert.equal(events[0]?.data?.parameter, 'model');
   assert.ok(!JSON.stringify(events).includes('private'));
 });
+
+test('API schema diagnostics identify nested tool parameters and retain only sanitized provider fields',()=>{
+  const logger=new Logger(()=>{},['sensitive-value']);
+  const summary=logger.captureError(new Error('wrapper',{cause:{status:400,request_id:'req_example',headers:{authorization:'Bearer secret'},
+    error:{type:'invalid_request_error',code:'invalid_function_parameters',param:'tools[1].parameters.properties.reference',
+      message:"Invalid schema for function 'assign_sprite': unsupported starts_with sensitive-value. Authorization: Basic credential"}}}),['read_file','assign_sprite']);
+  assert.equal(summary.tool,'assign_sprite');
+  assert.equal(summary.requestId,'req_example');
+  assert.equal(summary.errorType,'invalid_request_error');
+  assert.equal(summary.originalMessage,undefined);
+  assert.match(String(logger.diagnostics[0]?.originalMessage),/unsupported starts_with/);
+  assert.doesNotMatch(JSON.stringify(logger.diagnostics),/sensitive-value|Basic|credential|Bearer|authorization/i);
+  const quota=logger.captureError({status:429,code:'insufficient_quota'},[]);
+  const rate=logger.captureError({status:429,code:'rate_limit_exceeded'},[]);
+  assert.notEqual(quota.hint,rate.hint);
+});

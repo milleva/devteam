@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile, lstat } from 'node:fs/promises';
 import { setDefaultOpenAIKey, setTracingDisabled } from '@openai/agents';
 import { loadConfig } from './config/env.js';
+import { teamToolsets } from './agents/toolsets.js';
 import { createOpenAITeam } from './agents/team.js';
 import { createFilesystemTools, ProjectFilesystem, type ToolEvidence } from './tools/filesystem.js';
 import { UnityConnection } from './tools/unity.js';
@@ -101,13 +102,12 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     const files = filesystem ? createFilesystemTools(filesystem, !planningOnly) : { read: [], write: [] };
     stage = 'connect Unity MCP';
     unity = await UnityConnection.connect({ url: config.unityMcpUrl, filesystem, planningOnly: mode === 'planning', approve, mutex, logger, onEvidence, signal: controller.signal });
-    const programmerUnityTools = unity?.toolsFor('programmer') ?? [];
-    const readTools = inspection ? [...files.read, ...(unity?.toolsFor('inspection') ?? [])] : files.read;
-    logger.emit('tools', (planningOnly ? readTools : [...files.read, ...files.write, ...programmerUnityTools]).map(tool => tool.name).join(', ') || 'No project tools available.');
+    const toolsets = teamToolsets(files,unity,inspection);
+    const { programmerUnityTools, readTools } = toolsets;
+    logger.emit('tools', (planningOnly ? [...readTools,...toolsets.architectTools] : [...files.read, ...files.write, ...programmerUnityTools]).map(tool => tool.name).join(', ') || 'No project tools available.');
     stage = 'configure agents';
     const team = createOpenAITeam({
-      config, logger, direct:mode==='direct', readTools, writeTools: files.write, architectTools: !inspection ? unity?.toolsFor('inspection').filter(t => ['find_prefab','inspect_prefab','inspect_scene','inspect_gameobject'].includes(t.name)) : [],
-      programmerUnityTools, reviewerUnityTools: unity?.toolsFor('reviewer') ?? [],
+      config, logger, direct:mode==='direct', ...toolsets,
       evidence, signal: controller.signal,
     });
     stage = 'run workflow';
@@ -116,7 +116,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       process.exitCode = 2;
       return;
     }
-    const result = mode === 'direct' ? await executeDirect(cli.task, team, evidence, unity?.currentState.bind(unity)) : await developFeature(cli.task, team, {
+    const runWorkflow = async () => mode === 'direct' ? await executeDirect(cli.task, team, evidence, unity?.currentState.bind(unity)) : await developFeature(cli.task, team, {
       maxFixRounds: config.maxDevIterations, planningOnly, inspection, logger,
       approvePlan: async plan => {
         if (!files.write.length && !programmerUnityTools.length) return false;
@@ -130,11 +130,15 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         blockers: evidence.filter(e => e.outcome === 'failed' && !/^(TOO_LARGE|ENOENT):/.test(e.detail)).map(e => e.tool + ': ' + e.detail),
       }),
     });
+    const result = await runWorkflow().catch(error=>{
+      if (!logger.diagnostics.length) throw error;
+      return {status:'needs_attention',reason:logger.diagnostics.at(-1)?.hint ?? 'Agent execution failed.'};
+    });
     stage = 'save run report';
     const runId = randomUUID();
     await mkdir('runs', { recursive: true, mode: 0o700 });
     if (!(await lstat('runs')).isDirectory()) throw new Error('Unsafe report directory.');
-    const report = { runId, mode, durationMs: Math.round(performance.now() - start), totalTokens: logger.totalTokens, result,
+    const report = { runId, mode, durationMs: Math.round(performance.now() - start), totalTokens: logger.totalTokens, modelRequests:logger.modelRequests, toolResponseBytes:logger.toolResponseBytes, diagnostics:logger.diagnostics, result,
       operations: evidence.map(({ detail, ...fields }) => ({ ...fields, reason: fields.outcome === 'failed' ? detail : undefined })) };
     const json = JSON.stringify(report, (_key, value) => typeof value === 'string' ? redact(value, [config.apiKey]) : value, 2);
     const file = 'runs/' + runId + '.json';

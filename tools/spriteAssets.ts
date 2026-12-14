@@ -1,8 +1,8 @@
 import path from 'node:path';
 import { z } from 'zod';
 
-export const assetPath = z.string().startsWith('Assets/').max(512);
-const guid = z.string().regex(/^[a-f0-9]{32}$/i);
+export const assetPath = z.string().regex(/^Assets\//).max(512);
+const guid = z.string().regex(/^[a-fA-F0-9]{32}$/);
 export const reference = z.object({
   path: assetPath.nullable(), guid: guid.nullable(),
   spriteName: z.string().min(1).max(256).nullable(), fileID: z.string().regex(/^-?\d{1,19}$/).nullable(),
@@ -55,10 +55,11 @@ export class SpriteAssets {
   }
 
   async resolve(ref:Reference) {
-    const file = ref.path ?? this.paths.get(ref.guid ?? '');
+    const requestedGuid = ref.guid?.toLowerCase();
+    const file = ref.path ?? this.paths.get(requestedGuid ?? '');
     if (!file) throw new SpriteError('Supply the asset path or discover its GUID with find_sprites first.');
     const sprites = await this.list(file);
-    const matches = sprites.filter(s => (!ref.guid || ref.guid === s.guid) && (!ref.fileID || ref.fileID === s.fileID) && (!ref.spriteName || ref.spriteName === s.spriteName));
+    const matches = sprites.filter(s => (!requestedGuid || requestedGuid === s.guid.toLowerCase()) && (!ref.fileID || ref.fileID === s.fileID) && (!ref.spriteName || ref.spriteName === s.spriteName));
     if (matches.length !== 1) throw new SpriteError('Reference missing or ambiguous. Select an exact slice from list_sub_assets.');
     return matches[0]!;
   }

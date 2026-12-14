@@ -29,12 +29,18 @@ export function unityToolAllowed(name: string, args: Record<string, unknown>, ro
   if (name === 'run_tests') return role !== 'inspection';
   if (inspectNames.has(name)) return true;
   if (name === 'manage_scene') return sceneReads.has(String(args.action)) || (role === 'programmer' && sceneWrites.has(String(args.action)));
-  if (name === 'manage_gameobject' && args.component_properties != null) {
-    // Normalize JSON-encoded payloads before checking serialized and public property names.
-    try {
-      const props = typeof args.component_properties === 'string' ? JSON.parse(args.component_properties) : args.component_properties;
-      if (/"(?:m_)?sprite"\s*:/i.test(JSON.stringify(props)) || typeof props !== 'object') return false;
-    } catch { return false; }
+  if (name === 'manage_gameobject') {
+    for (const payload of [args.component_properties,args.components_to_add]) {
+      if (payload == null) continue;
+      if (payload === args.component_properties && typeof payload === 'string') {
+        try {
+          const parsed = JSON.parse(payload);
+          if (!parsed || typeof parsed !== 'object') return false;
+        } catch { return false; }
+      }
+      // Some server schemas accept JSON inside strings as well as native objects.
+      if (/"(?:m_)?sprite"\s*:/i.test(JSON.stringify(payload).replaceAll('\\',''))) return false;
+    }
   }
   if (name === 'manage_gameobject') return role === 'programmer' && objectWrites.has(String(args.action));
   return false;
@@ -268,8 +274,7 @@ export class UnityConnection {
       }),
     },role);
     const supports = (name:string,...keys:string[]) => this.discovered.some(d=>d.name===name && keys.every(k=>k in d.inputSchema.properties));
-    const foo = false
-    if (foo && supports('manage_asset', 'action', 'path', 'filter_type', 'page_number', 'page_size', 'search_pattern', 'generate_preview')) {
+    if (supports('manage_asset', 'action', 'path', 'filter_type', 'page_number', 'page_size', 'search_pattern', 'generate_preview')) {
       const assets = new SpriteAssets(async args=>{
         await this.verifyProject();
         await this.filesystem.resolvePath(String(args.path));
